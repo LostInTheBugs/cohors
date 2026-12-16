@@ -6,10 +6,16 @@ Le conteneur de l'app n'a ni socket Docker ni privilèges (choix de sécurité) 
 que DEMANDER. Ce script, lancé par le timer systemd `cohors-update.timer`, applique.
 
     python3 deploy/apply-update.py            # applique la demande en attente (s'il y en a)
-    python3 deploy/apply-update.py --dry-run  # ne change rien : montre ce qui serait fait
+    python3 deploy/apply-update.py --dry-run  # n'applique rien : montre ce qui serait fait
 
 Modes :
-  - images  (`image:` dans docker-compose.yml) : `docker compose pull` puis `up -d` ;
+  - images  (`image:` dans docker-compose.yml) : la version demandée est épinglée
+    (`COHORS_TAG=<version>` dans `.env`), puis `docker compose pull` et `up -d`. Après
+    redémarrage, la version réellement tournée est vérifiée via le label OCI
+    `org.opencontainers.image.version` ; un écart est un échec explicite — le panneau ne
+    doit jamais annoncer une version qui ne tourne pas. L'épinglage rend le retour arrière
+    possible. En dry-run, l'épingle est quand même écrite dans `.env` (seul effet
+    vérifiable sans Docker) mais aucune commande n'est exécutée ;
   - sources (`build:` dans docker-compose.yml) : archive de la version demandée téléchargée
     depuis GitHub, synchronisée (rsync, hors `.env`/`data/`), puis `up -d --build`.
 
@@ -99,9 +105,57 @@ def source_mode() -> bool:
     return re.search(r"^[ \t]+build:", text, re.M) is not None
 
 
-def apply_images() -> None:
+def set_env_tag(version: str) -> None:
+    """Épingle `COHORS_TAG=<version>` dans le `.env` de APP_DIR (le compose lit
+    `${COHORS_TAG:-latest}`) : met à jour la ligne existante ou l'ajoute en fin de fichier ;
+    les autres lignes sont conservées telles quelles. Écrit aussi en dry-run — c'est le seul
+    effet vérifiable sans Docker, et l'audit demande de pouvoir le contrôler."""
+    env = APP_DIR / ".env"
+    lines = env.read_text(encoding="utf-8").splitlines() if env.exists() else []
+    for i, line in enumerate(lines):
+        if line.split("=", 1)[0].strip() == "COHORS_TAG":
+            lines[i] = f"COHORS_TAG={version}"
+            break
+    else:
+        lines.append(f"COHORS_TAG={version}")
+    env.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    log(f"COHORS_TAG={version} épinglé dans {env}")
+
+
+def _docker_stdout(cmd: list[str]) -> str:
+    """Commande docker dont on veut la sortie texte (échec = RuntimeError, comme run())."""
+    res = subprocess.run(cmd, cwd=APP_DIR, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} — code {res.returncode} : {(res.stderr or res.stdout).strip()[-400:]}")
+    return res.stdout.strip()
+
+
+def verify_running_version(version: str) -> None:
+    """Vérifie que les conteneurs réellement démarrés portent la version demandée : label OCI
+    `org.opencontainers.image.version`, publié par le workflow d'image (docker/metadata-action,
+    `type=ref,event=tag` → la valeur est le tag tiré). Un écart = statut en échec : le panneau
+    « version X appliquée » ne doit jamais mentir."""
+    for service in ("app", "worker"):
+        cid = _docker_stdout(["docker", "compose", "ps", "-q", service])
+        if not cid:
+            raise RuntimeError(f"service « {service} » absent après le démarrage")
+        label = _docker_stdout(["docker", "inspect", "--format",
+                                '{{index .Config.Labels "org.opencontainers.image.version"}}', cid])
+        if label != version:
+            raise RuntimeError(f"« {service} » tourne en version {label or 'inconnue (label OCI absent)'}"
+                               f" — {version} demandée")
+
+
+def apply_images(version: str) -> None:
+    """Mode images : épingler la version demandée dans `.env` (COHORS_TAG), puis pull + up.
+    Sans épinglage, impossible de savoir quelle image tourne ni de revenir en arrière."""
+    set_env_tag(version)
+    if DRY:
+        log("dry-run : `docker compose pull` et `up -d` non exécutés")
+        return
     run(["docker", "compose", "pull"])
     run(["docker", "compose", "up", "-d", "--remove-orphans"])
+    verify_running_version(version)
 
 
 def apply_sources(version: str) -> None:
@@ -159,7 +213,7 @@ def main() -> int:
         if mode == "sources":
             apply_sources(version)
         else:
-            apply_images()
+            apply_images(version)
     except Exception as exc:  # noqa: BLE001 — on note l'échec, la demande est conservée
         log(f"ÉCHEC : {exc}")
         status(result=f"échec : {exc}"[:300], running="", running_at=0, at=time.time())

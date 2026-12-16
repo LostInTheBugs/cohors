@@ -2,12 +2,17 @@
 # Quick start: README → "Guild-officer quick start (no git, no build)".
 # Keep in sync with ../docker-compose.yml — same paths, isolation and environment knobs; the only
 # difference is that both services pull their published image instead of building from source.
+#
+# The image tag is pinned through COHORS_TAG: deploy/apply-update.py writes the release it
+# applies (and verifies that version actually started); ${COHORS_TAG:-latest} keeps a plain
+# `docker compose up` working when the pin is absent. Pinning is what makes an applied version
+# verifiable — and rolling back to a previous release possible.
 services:
   # The simulation worker: the ONLY component that sees /var/run/docker.sock.
   # The app submits jobs over a shared Unix socket; the worker re-validates everything and builds
   # every `docker run` itself.
   worker:
-    image: ghcr.io/lostinthebugs/cohors-simworker:latest
+    image: ghcr.io/lostinthebugs/cohors-simworker:${COHORS_TAG:-latest}
     container_name: cohors-simworker
     restart: unless-stopped
     healthcheck:
@@ -37,7 +42,7 @@ services:
       - SIM_JOBS_KEEP_H=${SIM_JOBS_KEEP_H:-168}
 
   app:
-    image: ghcr.io/lostinthebugs/cohors:latest
+    image: ghcr.io/lostinthebugs/cohors:${COHORS_TAG:-latest}
     container_name: cohors-app
     restart: unless-stopped
     # Non-root: no Docker socket here (APP_UID must own DATA_DIR on the host).

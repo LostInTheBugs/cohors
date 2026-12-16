@@ -130,8 +130,10 @@ def test_app_dockerfile_drops_root_and_docker_cli():
 def test_officer_compose_uses_prebuilt_images_and_keeps_the_socket_isolated():
     """Parcours « officier de guilde » : images GHCR uniquement (jamais de build), même isolation."""
     c = (ROOT / "deploy/docker-compose.yml").read_text(encoding="utf-8")
-    assert "ghcr.io/lostinthebugs/cohors:latest" in c
-    assert "ghcr.io/lostinthebugs/cohors-simworker:latest" in c
+    # Tag épinglé par l'applicateur de mise à jour (COHORS_TAG=<version> dans .env) ;
+    # repli :latest pour un `docker compose up` manuel hors applicateur.
+    assert "ghcr.io/lostinthebugs/cohors:${COHORS_TAG:-latest}" in c
+    assert "ghcr.io/lostinthebugs/cohors-simworker:${COHORS_TAG:-latest}" in c
     assert "build:" not in c, "le compose officier ne doit jamais builder"
     app = _compose_service(c, "app")
     worker = _compose_service(c, "worker")

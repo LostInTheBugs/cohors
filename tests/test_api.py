@@ -757,6 +757,70 @@ def test_applier_dry_run_succeeds_and_sets_at(tmp_path):
     assert st.get("at") is None or st.get("at") == 0, st
 
 
+def test_applier_image_mode_pins_env_tag_in_dry_run(tmp_path):
+    """Mode images + dry-run : COHORS_TAG=<version> est écrit dans le .env de APP_DIR, les
+    autres lignes sont conservées, la demande attend toujours. (Audit 2026-12 : sans
+    épinglage, « version X appliquée » ne prouvait rien et le retour arrière était impossible.)"""
+    import shutil as _sh
+    import subprocess as _sp
+    import sys as _sys
+    app = tmp_path / "app"
+    (app / "deploy").mkdir(parents=True)
+    (app / "data").mkdir()
+    # compose « images » : pas de build:, mais un tag piloté par COHORS_TAG
+    (app / "docker-compose.yml").write_text(
+        "services:\n  app:\n    image: ghcr.io/lostinthebugs/cohors:${COHORS_TAG:-latest}\n"
+        "  worker:\n    image: ghcr.io/lostinthebugs/cohors-simworker:${COHORS_TAG:-latest}\n",
+        encoding="utf-8")
+    (app / ".env").write_text(
+        "# cohors — deployment env\nPORT=8031\nDATA_DIR=/srv/cohors/data\n"
+        "COHORS_TAG=2099.01.001\n", encoding="utf-8")
+    _sh.copy(SRC_DIR / "deploy/apply-update.py", app / "deploy/apply-update.py")
+    env = {**os.environ, "DATA_DIR": str(app / "data")}
+
+    (app / "data/update-request.json").write_text(
+        json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    res = _sp.run([_sys.executable, str(app / "deploy/apply-update.py"), "--dry-run"],
+                  capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    st = json.loads((app / "data/update-applier.json").read_text(encoding="utf-8"))
+    assert st["result"] == "dry-run ok", st
+    assert (app / "data/update-request.json").exists()   # dry-run : la demande attend
+
+    env_text = (app / ".env").read_text(encoding="utf-8")
+    assert "COHORS_TAG=2099.04.005" in env_text          # la version demandée est épinglée
+    assert "COHORS_TAG=2099.01.001" not in env_text      # l'ancien tag a été remplacé
+    assert env_text.count("COHORS_TAG=") == 1            # pas de doublon
+    for keep in ("# cohors — deployment env", "PORT=8031", "DATA_DIR=/srv/cohors/data"):
+        assert keep in env_text, f"ligne perdue du .env : {keep}"
+
+
+def test_applier_image_mode_appends_env_tag_when_missing(tmp_path):
+    """Pas encore de COHORS_TAG dans le .env : la ligne est ajoutée en fin de fichier,
+    le reste est intact (même contrat que set_env_tag)."""
+    import shutil as _sh
+    import subprocess as _sp
+    import sys as _sys
+    app = tmp_path / "app"
+    (app / "deploy").mkdir(parents=True)
+    (app / "data").mkdir()
+    (app / "docker-compose.yml").write_text(
+        "services:\n  app:\n    image: ghcr.io/lostinthebugs/cohors:${COHORS_TAG:-latest}\n",
+        encoding="utf-8")
+    (app / ".env").write_text("PORT=8032\nDATA_DIR=/srv/cohors/data\n", encoding="utf-8")
+    _sh.copy(SRC_DIR / "deploy/apply-update.py", app / "deploy/apply-update.py")
+    env = {**os.environ, "DATA_DIR": str(app / "data")}
+
+    (app / "data/update-request.json").write_text(
+        json.dumps({"version": "2099.04.006", "by": "test"}), encoding="utf-8")
+    res = _sp.run([_sys.executable, str(app / "deploy/apply-update.py"), "--dry-run"],
+                  capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    lines = (app / ".env").read_text(encoding="utf-8").splitlines()
+    assert lines[-1] == "COHORS_TAG=2099.04.006"
+    assert lines[:2] == ["PORT=8032", "DATA_DIR=/srv/cohors/data"]
+
+
 def test_bis_json_all_src_fr_in_bis_content_map():
     """Chaque src_fr de bis.json doit être présent dans BIS_CONTENT_MAP."""
     import json as _json
