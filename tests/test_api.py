@@ -757,10 +757,10 @@ def test_applier_dry_run_succeeds_and_sets_at(tmp_path):
     assert st.get("at") is None or st.get("at") == 0, st
 
 
-def test_applier_image_mode_pins_env_tag_in_dry_run(tmp_path):
-    """Mode images + dry-run : COHORS_TAG=<version> est écrit dans le .env de APP_DIR, les
-    autres lignes sont conservées, la demande attend toujours. (Audit 2026-12 : sans
-    épinglage, « version X appliquée » ne prouvait rien et le retour arrière était impossible.)"""
+def test_applier_image_mode_dry_run_writes_nothing(tmp_path):
+    """Mode images + dry-run : le .env est INCHANGÉ — un dry-run ne modifie rien (il sert
+    justement à voir sans risque) ; la demande attend toujours, result == 'dry-run ok'.
+    (Audit 2026-12 : le dry-run annonce ce qu'il ferait, sans aucun effet de bord.)"""
     import shutil as _sh
     import subprocess as _sp
     import sys as _sys
@@ -777,6 +777,7 @@ def test_applier_image_mode_pins_env_tag_in_dry_run(tmp_path):
         "COHORS_TAG=2099.01.001\n", encoding="utf-8")
     _sh.copy(SRC_DIR / "deploy/apply-update.py", app / "deploy/apply-update.py")
     env = {**os.environ, "DATA_DIR": str(app / "data")}
+    env_before = (app / ".env").read_text(encoding="utf-8")
 
     (app / "data/update-request.json").write_text(
         json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
@@ -786,39 +787,87 @@ def test_applier_image_mode_pins_env_tag_in_dry_run(tmp_path):
     st = json.loads((app / "data/update-applier.json").read_text(encoding="utf-8"))
     assert st["result"] == "dry-run ok", st
     assert (app / "data/update-request.json").exists()   # dry-run : la demande attend
+    assert "écrirait COHORS_TAG=2099.04.005" in res.stdout   # il annonce ce qu'il ferait
 
-    env_text = (app / ".env").read_text(encoding="utf-8")
-    assert "COHORS_TAG=2099.04.005" in env_text          # la version demandée est épinglée
-    assert "COHORS_TAG=2099.01.001" not in env_text      # l'ancien tag a été remplacé
-    assert env_text.count("COHORS_TAG=") == 1            # pas de doublon
-    for keep in ("# cohors — deployment env", "PORT=8031", "DATA_DIR=/srv/cohors/data"):
-        assert keep in env_text, f"ligne perdue du .env : {keep}"
+    # un dry-run ne modifie RIEN : .env inchangé, octet pour octet
+    assert (app / ".env").read_text(encoding="utf-8") == env_before
 
 
-def test_applier_image_mode_appends_env_tag_when_missing(tmp_path):
-    """Pas encore de COHORS_TAG dans le .env : la ligne est ajoutée en fin de fichier,
-    le reste est intact (même contrat que set_env_tag)."""
-    import shutil as _sh
-    import subprocess as _sp
-    import sys as _sys
+def _load_apply_update(monkeypatch, tmp_path, name):
+    """Charge deploy/apply-update.py avec importlib (fichier hors package) avec un DATA_DIR
+    isolé ; APP_DIR est laissé à l'appelant pour le pointer sur un dossier tmp."""
+    import importlib.util
+    data = tmp_path / f"data-{name}"
+    data.mkdir(parents=True)
+    monkeypatch.setenv("DATA_DIR", str(data))
+    spec = importlib.util.spec_from_file_location(
+        f"apply_update_{name}", SRC_DIR / "deploy/apply-update.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_set_env_tag_pins_directly(tmp_path, monkeypatch):
+    """set_env_tag appelé directement (importlib, APP_DIR → tmp_path) : met à jour la ligne
+    existante sans doublon, l'ajoute en fin de fichier si absente, conserve les autres
+    lignes. Le mécanisme d'épinglage est testé à la source — le dry-run, lui, n'écrit rien
+    (voir test_applier_image_mode_dry_run_writes_nothing)."""
+    mod = _load_apply_update(monkeypatch, tmp_path, "setenv")
     app = tmp_path / "app"
-    (app / "deploy").mkdir(parents=True)
-    (app / "data").mkdir()
-    (app / "docker-compose.yml").write_text(
-        "services:\n  app:\n    image: ghcr.io/lostinthebugs/cohors:${COHORS_TAG:-latest}\n",
-        encoding="utf-8")
-    (app / ".env").write_text("PORT=8032\nDATA_DIR=/srv/cohors/data\n", encoding="utf-8")
-    _sh.copy(SRC_DIR / "deploy/apply-update.py", app / "deploy/apply-update.py")
-    env = {**os.environ, "DATA_DIR": str(app / "data")}
+    app.mkdir()
 
-    (app / "data/update-request.json").write_text(
-        json.dumps({"version": "2099.04.006", "by": "test"}), encoding="utf-8")
-    res = _sp.run([_sys.executable, str(app / "deploy/apply-update.py"), "--dry-run"],
-                  capture_output=True, text=True, env=env)
-    assert res.returncode == 0, res.stderr
+    # ligne existante : remplacée en place, pas de doublon
+    (app / ".env").write_text(
+        "# cohors — deployment env\nPORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.APP_DIR = app
+    mod.set_env_tag("2099.04.005")
+    text = (app / ".env").read_text(encoding="utf-8")
+    assert text.count("COHORS_TAG=") == 1
+    assert "COHORS_TAG=2099.04.005" in text
+    assert "COHORS_TAG=2099.01.001" not in text
+    for keep in ("# cohors — deployment env", "PORT=8031"):
+        assert keep in text, f"ligne perdue du .env : {keep}"
+
+    # ligne absente : ajoutée en fin de fichier, le reste intact
+    (app / ".env").write_text("PORT=8032\nDATA_DIR=/srv/cohors/data\n", encoding="utf-8")
+    mod.set_env_tag("2099.04.006")
     lines = (app / ".env").read_text(encoding="utf-8").splitlines()
     assert lines[-1] == "COHORS_TAG=2099.04.006"
     assert lines[:2] == ["PORT=8032", "DATA_DIR=/srv/cohors/data"]
+
+
+def test_applier_images_failure_restores_previous_env_tag(tmp_path, monkeypatch):
+    """Si pull, up ou verify échoue (run() remplacé par une fonction qui lève), le
+    COHORS_TAG précédent est restauré — ou son absence — et l'exception est relancée :
+    le prochain `docker compose up` ne doit pas démarrer une version qui n'a pas marché.
+    (Audit 2026-12.)"""
+    import pytest as _pytest
+
+    cases = {
+        "tag-present": "PORT=1\nCOHORS_TAG=2099.01.001\n",
+        "tag-absent": "PORT=1\n",
+        "no-env-file": None,
+    }
+    for name, initial in cases.items():
+        app = tmp_path / name
+        app.mkdir()
+        mod = _load_apply_update(monkeypatch, tmp_path, f"fail-{name}")
+        mod.APP_DIR = app
+        if initial is not None:
+            (app / ".env").write_text(initial, encoding="utf-8")
+
+        def boom(cmd):
+            raise RuntimeError(f"échec simulé : {' '.join(cmd)}")
+
+        mod.run = boom
+        with _pytest.raises(RuntimeError, match="échec simulé"):
+            mod.apply_images("2099.04.005")
+
+        if initial is None:
+            assert not (app / ".env").exists(), ".env créé par l'applicateur doit disparaître"
+        else:
+            assert (app / ".env").read_text(encoding="utf-8") == initial, "état d'avant non restauré"
 
 
 def test_bis_json_all_src_fr_in_bis_content_map():

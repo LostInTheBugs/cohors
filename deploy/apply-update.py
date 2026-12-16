@@ -6,7 +6,7 @@ Le conteneur de l'app n'a ni socket Docker ni privilèges (choix de sécurité) 
 que DEMANDER. Ce script, lancé par le timer systemd `cohors-update.timer`, applique.
 
     python3 deploy/apply-update.py            # applique la demande en attente (s'il y en a)
-    python3 deploy/apply-update.py --dry-run  # n'applique rien : montre ce qui serait fait
+    python3 deploy/apply-update.py --dry-run  # ne change rien : montre ce qui serait fait
 
 Modes :
   - images  (`image:` dans docker-compose.yml) : la version demandée est épinglée
@@ -14,8 +14,7 @@ Modes :
     redémarrage, la version réellement tournée est vérifiée via le label OCI
     `org.opencontainers.image.version` ; un écart est un échec explicite — le panneau ne
     doit jamais annoncer une version qui ne tourne pas. L'épinglage rend le retour arrière
-    possible. En dry-run, l'épingle est quand même écrite dans `.env` (seul effet
-    vérifiable sans Docker) mais aucune commande n'est exécutée ;
+    possible ;
   - sources (`build:` dans docker-compose.yml) : archive de la version demandée téléchargée
     depuis GitHub, synchronisée (rsync, hors `.env`/`data/`), puis `up -d --build`.
 
@@ -108,8 +107,7 @@ def source_mode() -> bool:
 def set_env_tag(version: str) -> None:
     """Épingle `COHORS_TAG=<version>` dans le `.env` de APP_DIR (le compose lit
     `${COHORS_TAG:-latest}`) : met à jour la ligne existante ou l'ajoute en fin de fichier ;
-    les autres lignes sont conservées telles quelles. Écrit aussi en dry-run — c'est le seul
-    effet vérifiable sans Docker, et l'audit demande de pouvoir le contrôler."""
+    les autres lignes sont conservées telles quelles."""
     env = APP_DIR / ".env"
     lines = env.read_text(encoding="utf-8").splitlines() if env.exists() else []
     for i, line in enumerate(lines):
@@ -120,6 +118,40 @@ def set_env_tag(version: str) -> None:
         lines.append(f"COHORS_TAG={version}")
     env.write_text("\n".join(lines) + "\n", encoding="utf-8")
     log(f"COHORS_TAG={version} épinglé dans {env}")
+
+
+def get_env_tag() -> str | None:
+    """Valeur courante de `COHORS_TAG` dans le `.env` de APP_DIR, ou `None` s'il est absent."""
+    try:
+        lines = (APP_DIR / ".env").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "COHORS_TAG":
+            return value
+    return None
+
+
+def restore_env_tag(previous: str | None) -> None:
+    """Remet `COHORS_TAG` dans son état précédent (valeur, ou absence) après un échec :
+    le prochain `docker compose up` (reboot, restart) ne doit pas démarrer une version
+    qui n'a pas marché."""
+    env = APP_DIR / ".env"
+    if not env.exists():
+        return
+    lines = env.read_text(encoding="utf-8").splitlines()
+    if previous is None:
+        lines = [l for l in lines if l.partition("=")[0].strip() != "COHORS_TAG"]
+    else:
+        for i, line in enumerate(lines):
+            if line.partition("=")[0].strip() == "COHORS_TAG":
+                lines[i] = f"COHORS_TAG={previous}"
+                break
+        else:
+            lines.append(f"COHORS_TAG={previous}")
+    env.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    log(f"COHORS_TAG restauré : {previous if previous is not None else '(absent)'}")
 
 
 def _docker_stdout(cmd: list[str]) -> str:
@@ -148,14 +180,28 @@ def verify_running_version(version: str) -> None:
 
 def apply_images(version: str) -> None:
     """Mode images : épingler la version demandée dans `.env` (COHORS_TAG), puis pull + up.
-    Sans épinglage, impossible de savoir quelle image tourne ni de revenir en arrière."""
-    set_env_tag(version)
+    Sans épinglage, impossible de savoir quelle image tourne ni de revenir en arrière.
+    Le dry-run n'écrit RIEN — il sert justement à voir sans risque : il annonce seulement
+    ce qu'il ferait. Si pull, up ou verify échoue, l'épinglage précédent est restauré puis
+    l'exception est relancée (le statut d'échec reste géré par main())."""
     if DRY:
-        log("dry-run : `docker compose pull` et `up -d` non exécutés")
+        log(f"dry-run : écrirait COHORS_TAG={version} dans .env ; "
+            "`docker compose pull` et `up -d` non exécutés")
         return
-    run(["docker", "compose", "pull"])
-    run(["docker", "compose", "up", "-d", "--remove-orphans"])
-    verify_running_version(version)
+    env = APP_DIR / ".env"
+    previous = get_env_tag()   # valeur précédente, ou None (absence) : restaurée en cas d'échec
+    env_existed = env.exists()
+    set_env_tag(version)
+    try:
+        run(["docker", "compose", "pull"])
+        run(["docker", "compose", "up", "-d", "--remove-orphans"])
+        verify_running_version(version)
+    except Exception:
+        if env_existed:
+            restore_env_tag(previous)
+        else:
+            env.unlink(missing_ok=True)   # .env créé par l'applicateur : retour à la case départ
+        raise
 
 
 def apply_sources(version: str) -> None:
