@@ -33,7 +33,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 APP_DIR = Path(__file__).resolve().parent.parent
 
@@ -204,6 +204,29 @@ def apply_images(version: str) -> None:
         raise
 
 
+def _safe_members(tar) -> list:
+    """Valide les membres avant extraction (audit 2026-12).
+
+    Même logique que _extract_backup (app/routers/admin_backup.py), dupliquée ici parce que
+    ce script est AUTONOME sur l'hôte : il tourne avant l'application et ne peut pas importer
+    app/. RuntimeError dès qu'un membre est dangereux — chemin absolu, composant « .. », ou
+    type autre que fichier/dossier (symlink, hardlink, device…) : une telle archive est un
+    artefact compromis, la mise à jour est refusée, pas nettoyée.
+    """
+    safe = []
+    for m in tar.getmembers():
+        # `removeprefix` et non `lstrip` : lstrip("./") retire TOUTES les occurrences des
+        # caractères '.' et '/' en tête — « ../evil » devenait « evil » et passait les
+        # contrôles (audit 2026-12). C'est le nom BRUT qui est validé.
+        name = m.name.removeprefix("./")
+        if name.startswith("/") or ".." in PurePosixPath(name).parts:
+            raise RuntimeError(f"archive refusée : membre au chemin non sûr {m.name!r}")
+        if not (m.isfile() or m.isdir()):
+            raise RuntimeError(f"archive refusée : membre autre qu'un fichier ou dossier {m.name!r}")
+        safe.append(m)
+    return safe
+
+
 def apply_sources(version: str) -> None:
     if shutil.which("rsync") is None:
         raise RuntimeError("rsync absent sur l'hôte")
@@ -216,10 +239,13 @@ def apply_sources(version: str) -> None:
     archive = tmp / "src.tar.gz"
     urllib.request.urlretrieve(url, archive)
     with tarfile.open(archive) as tar:
+        members = _safe_members(tar)   # validés AVANT extraction (audit 2026-12)
         try:
-            tar.extractall(tmp / "src", filter="data")
-        except TypeError:      # Python antérieur à 3.12
-            tar.extractall(tmp / "src")
+            tar.extractall(tmp / "src", members=members, filter="data")
+        except TypeError:      # Python antérieur à 3.12 : pas de filtre natif
+            # Les membres sont validés ci-dessus (nom + type) : l'extraction sans filtre ne
+            # voit que des fichiers et dossiers réguliers, plus aucun chemin dangereux.
+            tar.extractall(tmp / "src", members=members)
     roots = [p for p in (tmp / "src").iterdir() if p.is_dir()]
     if not roots or not (roots[0] / "docker-compose.yml").exists():
         raise RuntimeError("archive inattendue (docker-compose.yml absent)")

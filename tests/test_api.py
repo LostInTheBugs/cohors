@@ -659,6 +659,62 @@ def test_applier_script_refuses_bad_version_and_signals_heartbeat(tmp_path):
     assert st.get("applied") is None
 
 
+def test_applier_safe_members_rejects_dangerous_tar_entries():
+    """Audit 2026-12 — apply_sources() valide les membres AVANT extractall (même logique que
+    _extract_backup, dupliquée : le script est autonome sur l'hôte, il ne peut pas importer
+    app/). Chemin absolu, composant « .. », symlink : RuntimeError — l'archive est un artefact
+    compromis, la mise à jour est refusée, pas sanitized. Préfixe « ./ » légitime accepté."""
+    import importlib.util as _ilu
+    import io as _io
+    import tarfile as _tar
+
+    spec = _ilu.spec_from_file_location("apply_update_mod", SRC_DIR / "deploy/apply-update.py")
+    assert spec is not None and spec.loader is not None
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def _tar_bytes(entries):
+        buf = _io.BytesIO()
+        with _tar.open(fileobj=buf, mode="w:gz") as tar:
+            for name, kind, payload in entries:
+                ti = _tar.TarInfo(name)
+                if kind == "fichier":
+                    ti.size = len(payload)
+                    tar.addfile(ti, _io.BytesIO(payload))
+                elif kind == "dossier":
+                    ti.type = _tar.DIRTYPE
+                    tar.addfile(ti)
+                elif kind == "symlink":
+                    ti.type = _tar.SYMTYPE
+                    ti.linkname = payload
+                    tar.addfile(ti)
+        return buf.getvalue()
+
+    def _tar_file(data):
+        # _safe_members attend un objet TarFile (il appelle lui-même getmembers())
+        return _tar.open(fileobj=_io.BytesIO(data), mode="r:gz")
+
+    # archive légitime (format source GitHub : dossier racine + fichiers) : validée
+    ok = _tar_bytes([("cohors-2099.01.001/", "dossier", b""),
+                     ("cohors-2099.01.001/docker-compose.yml", "fichier", b"services:")])
+    assert len(mod._safe_members(_tar_file(ok))) == 2
+
+    # préfixe « ./ » légitime : removeprefix, pas lstrip (audit 2026-12)
+    ok = _tar_bytes([("./manifest.json", "fichier", b"{}")])
+    assert len(mod._safe_members(_tar_file(ok))) == 1
+
+    for dangerous, attendu in [(("../evil", "fichier", b"x"), "chemin non sûr"),
+                               (("/etc/evil", "fichier", b"x"), "chemin non sûr"),
+                               (("link", "symlink", "/etc/passwd"), "autre qu'un fichier")]:
+        arc = _tar_bytes([dangerous])
+        try:
+            mod._safe_members(_tar_file(arc))
+        except RuntimeError as exc:
+            assert attendu in str(exc), str(exc)
+        else:
+            raise AssertionError("membre dangereux accepté : %r" % (dangerous,))
+
+
 def test_stuff_cur_returns_200_and_max_rank_modes(monkeypatch):
     """POST /api/stuff en mode cur renvoie 200 sans deadlock ; mode='max' et max_rank=True seul
     donnent plan['max_rank'] == True. Ce test a attrapé le bug de _normalize (v.get('mode',
