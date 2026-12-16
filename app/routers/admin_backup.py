@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
@@ -103,8 +103,9 @@ async def _read_restore_upload(request: Request) -> bytes:
 def _extract_backup(data: bytes, dest: Path) -> tuple[dict, Path, list]:
     """Extrait et VALIDE l'archive dans un dossier temporaire : retourne (manifest, base extraite).
 
-    Rien n'est appliqué ici : chemins contrôlés (pas de « .. » ni d'absolu), manifest + base
-    exigés, integrity_check + tables vitales présentes. Une archive douteuse → 400 explicite.
+    Rien n'est appliqué ici : nom BRUT de chaque membre validé (pas d'absolu, pas de « .. »,
+    uniquement fichiers et dossiers simples), manifest + base exigés, integrity_check + tables
+    vitales présentes. Une archive douteuse → 400 explicite.
     """
     import io
     import tarfile
@@ -118,9 +119,15 @@ def _extract_backup(data: bytes, dest: Path) -> tuple[dict, Path, list]:
     total = 0
     with tar:
         for m in tar.getmembers():
-            name = m.name.lstrip("./")
-            if name.startswith("/") or ".." in name.split("/"):
+            # `removeprefix` et non `lstrip` : lstrip("./") retire TOUTES les occurrences des
+            # caractères '.' et '/' en tête — « ../evil » devenait « evil » et passait les
+            # contrôles ci-dessous (audit 2026-12). C'est le nom BRUT qui est validé.
+            name = m.name.removeprefix("./")
+            if name.startswith("/") or ".." in PurePosixPath(name).parts:
                 raise HTTPException(400, "archive refusée (chemin non sûr)")
+            # Ni fichier ni dossier simple (symlink, hardlink, device…) : refusé à la source.
+            if not (m.isfile() or m.isdir()):
+                raise HTTPException(400, "archive refusée (membre autre qu'un fichier ou dossier)")
             if not m.isfile():
                 continue
             total += m.size
@@ -137,10 +144,9 @@ def _extract_backup(data: bytes, dest: Path) -> tuple[dict, Path, list]:
         if "manifest.json" not in members or "wow.sqlite" not in members:
             raise HTTPException(400, "archive invalide : manifest.json et wow.sqlite attendus")
         dest.mkdir(parents=True, exist_ok=True)
-        try:
-            tar.extractall(dest, members=list(members.values()), filter="data")
-        except TypeError:   # Python < 3.12 : pas de filtre natif (nos contrôles suffisent)
-            tar.extractall(dest, members=list(members.values()))
+        # filter="data" existe en Python ≥ 3.12 (l'image Docker) : plus de repli sans filtre
+        # (audit 2026-12) — et de toute façon chaque membre est validé un par un ci-dessus.
+        tar.extractall(dest, members=list(members.values()), filter="data")
     db = dest / "wow.sqlite"
     try:
         chk = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
@@ -210,15 +216,15 @@ def _ver_tuple(v) -> tuple:
 def _counts_of(db: Path) -> dict:
     out = {}
     try:
-        c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
         try:
             for t in ("users", "char_professions", "craft_recipes", "sims"):
                 try:
-                    out[t] = c.execute("SELECT COUNT(*) FROM " + t).fetchone()[0]
+                    out[t] = con.execute("SELECT COUNT(*) FROM " + t).fetchone()[0]
                 except sqlite3.Error:
                     out[t] = None
         finally:
-            c.close()
+            con.close()
     except sqlite3.Error:
         pass
     return out
@@ -263,7 +269,7 @@ async def api_admin_restore(request: Request):
                 rolled = Path(str(DB_PATH) + ".pre-restore-" + time.strftime("%Y%m%d-%H%M%S"))
                 if rolled.exists():     # deux restaurations dans la même seconde
                     rolled = Path(str(rolled) + "-" + uuid.uuid4().hex[:4])
-                os.replace(str(DB_PATH), str(rolled))
+                os.replace(str(DB_PATH), rolled)
                 # ne garde que les 3 filets les plus récents — en ignorant les fichiers
                 # annexes (-shm/-wal que sqlite peut créer à côté d'un filet rouvert)
                 caps = [p for p in sorted(DATA_DIR.glob("wow.sqlite.pre-restore-*"))
