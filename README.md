@@ -345,8 +345,13 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
 
   The updater uses the **same `DATA_DIR` as your deployment** (from the environment, otherwise the
   `DATA_DIR=` line of the `.env` next to `docker-compose.yml`), so the panel can read its heartbeat.
-  Image-based deployments (`deploy/docker-compose.yml`) pull the new images; source-based ones
-  download the requested release tarball and rebuild.
+  Image-based deployments (`deploy/docker-compose.yml`) pin `COHORS_TAG=<version>` in that same
+  `.env` (the compose file reads `${COHORS_TAG:-latest}`), pull the new images, then verify after
+  the restart that the running containers actually carry the requested version (OCI label
+  `org.opencontainers.image.version`) — a mismatch is reported as a failure, so the panel can
+  never claim a version that is not running. To roll back, set `COHORS_TAG` to an earlier release
+  in `.env`, then `docker compose up -d`. Source-based ones download the requested release
+  tarball and rebuild.
   Without the timer, the 🔎 check still works and the request simply waits (the panel says the
   updater is not installed).
 - Each Cohors release pins a dated SimulationCraft build. The worker pre-pulls it on start; set SIMC_IMAGE to override it. Maintainers update the pin with `python3 tools/bump_simc.py` (`--dry-run` to preview).
