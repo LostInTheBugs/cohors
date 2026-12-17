@@ -291,6 +291,74 @@ def test_restore_rejects_decompression_bomb(monkeypatch):
     assert "décompressée" in r.json()["detail"]
 
 
+def _member_tar_bytes(entries):
+    """Archive tar.gz avec des membres de tous types : [(nom, type, payload)] — type ∈
+    {fichier, dossier, symlink, hardlink}. Pour les tests de durcissement de l'extraction
+    (audit 2026-12) ; `_tar_bytes` ci-dessus ne sait produire que des fichiers."""
+    import io as _io
+    import tarfile as _tar
+
+    buf = _io.BytesIO()
+    with _tar.open(fileobj=buf, mode="w:gz") as tar:
+        for name, kind, payload in entries:
+            ti = _tar.TarInfo(name)
+            if kind == "fichier":
+                ti.size = len(payload)
+                tar.addfile(ti, _io.BytesIO(payload))
+            elif kind == "dossier":
+                ti.type = _tar.DIRTYPE
+                tar.addfile(ti)
+            elif kind == "symlink":
+                ti.type = _tar.SYMTYPE
+                ti.linkname = payload
+                tar.addfile(ti)
+            elif kind == "hardlink":
+                ti.type = _tar.LNKTYPE
+                ti.linkname = payload
+                tar.addfile(ti)
+    return buf.getvalue()
+
+
+def test_restore_rejects_unsafe_member_names_and_types():
+    """Audit 2026-12 : le nom BRUT du membre est validé avant extraction. L'ancien
+    `lstrip("./")` retirait tous les '.' et '/' en tête — « ../evil » devenait « evil » et
+    passait les contrôles ; seul filter="data" (Python ≥ 3.12) protégeait, et le repli
+    `except TypeError` sans filtre réintroduisait la faille en deçà de 3.12 (supprimé).
+    Chaque archive dangereuse doit donner un 400 explicite."""
+    c = _admin_client("adminbak-mauvais@test.local", "10.99.12.1")
+
+    # « ../evil » : composant ".." → refusé
+    arc = _member_tar_bytes([("../evil", "fichier", b"x")])
+    r = c.post("/api/admin/restore/preview", content=arc)
+    assert r.status_code == 400
+    assert "chemin non sûr" in r.json()["detail"]
+
+    # « /etc/evil » : chemin absolu → refusé
+    arc = _member_tar_bytes([("/etc/evil", "fichier", b"x")])
+    r = c.post("/api/admin/restore/preview", content=arc)
+    assert r.status_code == 400
+    assert "chemin non sûr" in r.json()["detail"]
+
+    # symlink : ni fichier ni dossier → refusé (jamais extrait)
+    arc = _member_tar_bytes([("link", "symlink", "/etc/passwd")])
+    r = c.post("/api/admin/restore/preview", content=arc)
+    assert r.status_code == 400
+    assert "autre qu'un fichier" in r.json()["detail"]
+
+    # hardlink : idem
+    arc = _member_tar_bytes([("link", "hardlink", "wow.sqlite")])
+    r = c.post("/api/admin/restore/preview", content=arc)
+    assert r.status_code == 400
+
+    # préfixe « ./ » légitime toujours accepté (removeprefix, pas lstrip) : l'archive passe
+    # le contrôle de chemin et est refusée plus loin, pour une AUTRE raison (base invalide)
+    arc = _member_tar_bytes([("./manifest.json", "fichier", b'{"app": "Cohors"}'),
+                             ("./wow.sqlite", "fichier", b"x")])
+    r = c.post("/api/admin/restore/preview", content=arc)
+    assert r.status_code == 400
+    assert "chemin non sûr" not in r.json()["detail"]
+
+
 def _purge_rollbacks():
     """DATA_DIR est partagé sur toute la session pytest : on part d'un état net
     (filets horodatés, filet simple d'avant les horodatages, annexes -shm/-wal)."""
