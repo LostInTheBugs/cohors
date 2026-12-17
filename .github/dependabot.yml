@@ -9,3 +9,19 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # Les FROM des Dockerfiles sont épinglés par digest ; sans cet écosystème
+  # l'épinglage gèlerait les correctifs de sécurité des images de base.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /worker
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
