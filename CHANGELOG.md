@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.001 - 2026-12-17
+
+### Security
+
+- Docker updates are now verified end to end. The update tool records the target version in
+  `.env` (`COHORS_TAG`), pulls exactly that version's images, and after the restart checks
+  the version actually running (the `org.opencontainers.image.version` label of the
+  containers). If anything fails — pull, start, or verification — the previous configuration
+  is restored, so a failed update can no longer leave the guild site on a broken or mixed
+  version. Rolling back to the previous version remains a one-line change in `.env`.
+- The update tool's dry-run only reports what it would do; it changes nothing on disk.
+- Backup restoration and update archives are validated before extraction: every member is
+  checked (regular files and directories only, no path escaping the target folder, no
+  symlinks). A single suspicious member rejects the whole archive instead of being cleaned
+  up member by member.
+- Base images are pinned by digest: the app image builds from `python:3.12-slim` pinned to
+  `sha256:5b5fe805…` and the worker additionally from `docker:cli` pinned to
+  `sha256:cc8dfc33…`, so two builds of the same release always start from identical images.
+  Dependabot (docker ecosystem) now watches both Dockerfiles and opens weekly PRs to keep
+  the pinned digests current, so security fixes still flow in.
+
 ## 2026.10.064 - 2026-10-17
 
 ### Security
