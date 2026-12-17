@@ -6,7 +6,9 @@
 # droits root (uid/gid : voir la directive USER ci-dessous, surchargée par
 # compose via APP_UID).
 
-FROM python:3.12-slim
+# Base épinglée par digest d'index multi-arch (reproductibilité des builds) ;
+# Dependabot (écosystème docker) met à jour le digest.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
