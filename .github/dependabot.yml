@@ -11,10 +11,16 @@ updates:
         patterns: ["*"]
   # Les FROM des Dockerfiles sont épinglés par digest ; sans cet écosystème
   # l'épinglage gèlerait les correctifs de sécurité des images de base.
+  # Seules les mises à jour de digest (et de patch) sont attendues : toute
+  # montée de version majeure/mineure du runtime (ex. python 3.12 -> 3.15,
+  # cf. PR #141/#142 fermées) doit rester un choix manuel explicite.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       docker:
         patterns: ["*"]
@@ -22,6 +28,9 @@ updates:
     directory: /worker
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       docker:
         patterns: ["*"]
