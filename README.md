@@ -340,7 +340,7 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   # Correct: WorkingDirectory=/opt/cohors
   # Wrong:   WorkingDirectory=/opt/cohors/app
   sudo systemctl daemon-reload && sudo systemctl enable --now cohors-update.timer
-  python3 deploy/apply-update.py --dry-run   # sanity check, changes nothing
+  python3 deploy/apply-update.py --dry-run   # n'applique rien : ni .env, ni Docker ; met seulement à jour le statut et le journal de l'updater
   ```
 
   The updater uses the **same `DATA_DIR` as your deployment** (from the environment, otherwise the

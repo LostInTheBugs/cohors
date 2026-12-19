@@ -884,7 +884,8 @@ def test_applier_dry_run_succeeds_and_sets_at(tmp_path):
 def test_applier_image_mode_dry_run_writes_nothing(tmp_path):
     """Mode images + dry-run : le .env est INCHANGÉ — un dry-run ne modifie rien (il sert
     justement à voir sans risque) ; la demande attend toujours, result == 'dry-run ok'.
-    (Audit 2026-12 : le dry-run annonce ce qu'il ferait, sans aucun effet de bord.)"""
+    (Audit 2026-12 : le dry-run annonce ce qu'il ferait ; seuls le statut et le journal de
+    l'updater sont écrits — voir test_applier_dry_run_touches_only_status_and_log.)"""
     import shutil as _sh
     import subprocess as _sp
     import sys as _sys
@@ -915,6 +916,44 @@ def test_applier_image_mode_dry_run_writes_nothing(tmp_path):
 
     # un dry-run ne modifie RIEN : .env inchangé, octet pour octet
     assert (app / ".env").read_text(encoding="utf-8") == env_before
+
+
+def test_applier_dry_run_touches_only_status_and_log(tmp_path):
+    """Dry-run : compare la liste des fichiers avant/après — ni .env, ni Docker, ni rien
+    d'autre ; seuls le statut et le journal de l'updater sont créés ou modifiés.
+    (Audit 2026-12 : la doc promettait « ne change rien », c'était trop large.)"""
+    import hashlib
+    import shutil as _sh
+    import subprocess as _sp
+    import sys as _sys
+
+    app = tmp_path / "app"
+    (app / "deploy").mkdir(parents=True)
+    (app / "data").mkdir()
+    (app / "docker-compose.yml").write_text(
+        "services:\n  app:\n    image: ghcr.io/lostinthebugs/cohors:${COHORS_TAG:-latest}\n"
+        "  worker:\n    image: ghcr.io/lostinthebugs/cohors-simworker:${COHORS_TAG:-latest}\n",
+        encoding="utf-8")
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    (app / "data/update-request.json").write_text(
+        json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    _sh.copy(SRC_DIR / "deploy/apply-update.py", app / "deploy/apply-update.py")
+
+    def snapshot():
+        return {str(f.relative_to(app)): hashlib.sha256(f.read_bytes()).hexdigest()
+                for f in sorted(app.rglob("*")) if f.is_file()}
+
+    before = snapshot()
+    res = _sp.run([_sys.executable, str(app / "deploy/apply-update.py"), "--dry-run"],
+                  capture_output=True, text=True,
+                  env={**os.environ, "DATA_DIR": str(app / "data")})
+    assert res.returncode == 0, res.stderr
+    after = snapshot()
+
+    created = set(after) - set(before)
+    modified = {f for f in before if after.get(f) != before[f]}
+    assert created | modified == {"data/update-applier.json", "data/update.log"}, (
+        f"effets de bord inattendus : créés={sorted(created)} modifiés={sorted(modified)}")
 
 
 def _load_apply_update(monkeypatch, tmp_path, name):
@@ -961,37 +1000,198 @@ def test_set_env_tag_pins_directly(tmp_path, monkeypatch):
     assert lines[:2] == ["PORT=8032", "DATA_DIR=/srv/cohors/data"]
 
 
-def test_applier_images_failure_restores_previous_env_tag(tmp_path, monkeypatch):
-    """Si pull, up ou verify échoue (run() remplacé par une fonction qui lève), le
-    COHORS_TAG précédent est restauré — ou son absence — et l'exception est relancée :
-    le prochain `docker compose up` ne doit pas démarrer une version qui n'a pas marché.
-    (Audit 2026-12.)"""
+class _FakeDocker:
+    """Faux Docker en mémoire pour apply-update.py : remplace run() et _docker_stdout().
+    - `running` : version tournée par service ({"app": ..., "worker": ...}) ; un service
+      absent du dict n'a pas de conteneur, une valeur "" = conteneur sans label OCI.
+    - `up` applique le COHORS_TAG courant du `.env` aux deux services.
+    - `fail_pull` : pull lève ; `fail_up` : le premier up lève sans rien changer ;
+      `partial_up` : le premier up ne bascule que l'app (worker resté sur l'ancienne) ;
+      `fail_rollback_up` : le second up lève ; `rollback_noop` : le second up ne change rien
+      (ancienne image absente en local, par exemple).
+    (Audit 2026-12 : les tests de rollback doivent porter sur l'état final du système,
+    ce qui tourne, pas seulement sur le fichier .env.)"""
+
+    def __init__(self, app, running=None, *, fail_pull=False, fail_up=False,
+                 partial_up=False, fail_rollback_up=False, rollback_noop=False):
+        self.app = app
+        self.running = dict(running or {})
+        self.fail_pull = fail_pull
+        self.fail_up = fail_up
+        self.partial_up = partial_up
+        self.fail_rollback_up = fail_rollback_up
+        self.rollback_noop = rollback_noop
+        self.pulls = 0
+        self.ups = 0
+
+    def _env_tag(self):
+        try:
+            text = (self.app / ".env").read_text(encoding="utf-8")
+        except OSError:
+            return "latest"
+        for line in text.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == "COHORS_TAG":
+                return value.strip() or "latest"
+        return "latest"
+
+    def run(self, cmd):
+        joined = " ".join(cmd)
+        if joined.endswith("compose pull"):
+            self.pulls += 1
+            if self.fail_pull:
+                raise RuntimeError("pull échoué (faux Docker)")
+            return
+        if "compose up" in joined:
+            self.ups += 1
+            if self.ups == 1 and self.fail_up:
+                raise RuntimeError("up échoué (faux Docker)")
+            if self.ups > 1 and self.fail_rollback_up:
+                raise RuntimeError("up de retour arrière échoué (faux Docker)")
+            if self.ups > 1 and self.rollback_noop:
+                return
+            tag = self._env_tag()
+            if self.ups == 1 and self.partial_up:
+                self.running["app"] = tag          # app basculée, worker resté en arrière
+            else:
+                self.running["app"] = tag
+                self.running["worker"] = tag
+            return
+        raise AssertionError(f"commande inattendue : {joined}")
+
+    def _docker_stdout(self, cmd):
+        if cmd[:4] == ["docker", "compose", "ps", "-q"]:
+            service = cmd[-1]
+            return f"cid-{service}" if service in self.running else ""
+        if cmd[:2] == ["docker", "inspect"]:
+            service = cmd[-1].removeprefix("cid-")
+            return self.running.get(service, "")
+        raise AssertionError(f"commande docker inattendue : {' '.join(cmd)}")
+
+
+def _fake_updater(monkeypatch, tmp_path, name, **fake_kwargs):
+    """Charge apply-update.py (importlib, DATA_DIR isolé) sur un APP_DIR tmp en mode images,
+    avec un faux Docker en mémoire branché sur run() et _docker_stdout()."""
+    mod = _load_apply_update(monkeypatch, tmp_path, name)
+    app = tmp_path / f"app-{name}"
+    app.mkdir()
+    (app / "docker-compose.yml").write_text(
+        "services:\n  app:\n    image: ghcr.io/lostinthebugs/cohors:${COHORS_TAG:-latest}\n"
+        "  worker:\n    image: ghcr.io/lostinthebugs/cohors-simworker:${COHORS_TAG:-latest}\n",
+        encoding="utf-8")
+    mod.APP_DIR = app
+    fake = _FakeDocker(app, **fake_kwargs)
+    monkeypatch.setattr(mod, "run", fake.run)
+    monkeypatch.setattr(mod, "_docker_stdout", fake._docker_stdout)
+    return mod, app, fake
+
+
+def test_update_pull_failure_restores_env_and_changes_nothing(tmp_path, monkeypatch):
+    """Échec pendant pull : .env restauré, AUCUN second « up », rien n'a changé côté
+    conteneurs, statut « échec pendant pull, rien n'a changé ». (Audit 2026-12.)"""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "pull-fail",
+        running={"app": "2099.01.001", "worker": "2099.01.001"}, fail_pull=True)
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    # état final du faux Docker : les deux services tournent toujours l'ancienne version
+    assert fake.running == {"app": "2099.01.001", "worker": "2099.01.001"}
+    assert fake.pulls == 1 and fake.ups == 0, "aucun second « up » ne doit être lancé après un pull raté"
+    assert "COHORS_TAG=2099.01.001" in (app / ".env").read_text(encoding="utf-8")
+    assert "COHORS_TAG=2099.04.005" not in (app / ".env").read_text(encoding="utf-8")
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith("échec pendant pull, rien n'a changé"), st
+
+
+def test_update_verify_failure_rolls_running_containers_back(tmp_path, monkeypatch):
+    """Le up passe mais la vérification échoue (app en nouvelle version, worker resté en
+    arrière) : un second « up » est lancé avec le .env restauré, les DEUX services
+    reviennent à l'ancienne version, statut « retour à X réussi ». (Audit 2026-12 : les
+    tests ne regardaient que .env, pas ce qui tourne.)"""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "verify-fail",
+        running={"app": "2099.01.001", "worker": "2099.01.001"}, partial_up=True)
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    assert fake.ups == 2, "le retour arrière doit relancer un « up »"
+    # état final du faux Docker : les DEUX services sont revenus à l'ancienne version
+    assert fake.running == {"app": "2099.01.001", "worker": "2099.01.001"}
+    text = (app / ".env").read_text(encoding="utf-8")
+    assert "COHORS_TAG=2099.01.001" in text and "COHORS_TAG=2099.04.005" not in text
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith("échec, retour à 2099.01.001 réussi"), st
+
+
+def test_update_rollback_failure_reports_intervention_and_reraises_original(tmp_path, monkeypatch):
+    """Le retour arrière échoue à son tour (second up en erreur, ou sans effet) : statut
+    « ÉCHOUÉ : intervention requise » et l'exception D'ORIGINE est relancée telle quelle
+    (main() garde la gestion de l'échec)."""
     import pytest as _pytest
 
-    cases = {
-        "tag-present": "PORT=1\nCOHORS_TAG=2099.01.001\n",
-        "tag-absent": "PORT=1\n",
-        "no-env-file": None,
-    }
-    for name, initial in cases.items():
-        app = tmp_path / name
-        app.mkdir()
-        mod = _load_apply_update(monkeypatch, tmp_path, f"fail-{name}")
-        mod.APP_DIR = app
-        if initial is not None:
-            (app / ".env").write_text(initial, encoding="utf-8")
+    for name, extra in (("rollback-noop", {"rollback_noop": True}),
+                        ("rollback-up-fail", {"fail_rollback_up": True})):
+        mod, app, fake = _fake_updater(
+            monkeypatch, tmp_path, name,
+            running={"app": "2099.01.001", "worker": "2099.01.001"},
+            partial_up=True, **extra)
+        (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
 
-        def boom(cmd):
-            raise RuntimeError(f"échec simulé : {' '.join(cmd)}")
-
-        mod.run = boom
-        with _pytest.raises(RuntimeError, match="échec simulé"):
+        with _pytest.raises(RuntimeError) as excinfo:
             mod.apply_images("2099.04.005")
 
+        # l'exception d'origine est celle de la vérification (worker resté en arrière)
+        assert "worker" in str(excinfo.value) and "2099.04.005" in str(excinfo.value), excinfo.value
+        note = getattr(excinfo.value, "rollback_status", "")
+        assert note.startswith("échec, retour à 2099.01.001 ÉCHOUÉ : intervention requise"), note
+        # l'état final reste mélangé : c'est bien une intervention humaine qui est requise
+        assert fake.running["app"] == "2099.04.005"
+        assert "COHORS_TAG=2099.01.001" in (app / ".env").read_text(encoding="utf-8")
+
+
+def test_update_rollback_failure_status_written_by_main(tmp_path, monkeypatch):
+    """Échec du retour arrière vu par main() : le statut lu par le panneau dit
+    « intervention requise » et la demande n'est pas supprimée."""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "rollback-status",
+        running={"app": "2099.01.001", "worker": "2099.01.001"},
+        partial_up=True, rollback_noop=True)
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith("échec, retour à 2099.01.001 ÉCHOUÉ : intervention requise"), st
+    assert mod.REQ.exists(), "en échec, la demande est conservée"
+    assert fake.running == {"app": "2099.04.005", "worker": "2099.01.001"}
+
+
+def test_update_first_install_failure_does_not_claim_rollback(tmp_path, monkeypatch):
+    """Première installation (aucun conteneur, ou label OCI absent) : en cas d'échec après
+    le début du up, .env est restauré mais AUCUN retour arrière n'est prétendu — le statut
+    le dit explicitement."""
+    for name, running, initial in (
+            ("no-container", {}, None),
+            ("no-label", {"app": "", "worker": ""}, "PORT=1\n")):
+        mod, app, fake = _fake_updater(monkeypatch, tmp_path, name,
+                                       running=running, fail_up=True)
+        if initial is not None:
+            (app / ".env").write_text(initial, encoding="utf-8")
+        mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+        assert mod.main() == 1
+        st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+        assert st["result"].startswith("échec, aucune version précédente connue"), st
+        assert "pas de retour arrière" in st["result"], st
+        assert "réussi" not in st["result"] and "ÉCHOUÉ" not in st["result"], st
         if initial is None:
             assert not (app / ".env").exists(), ".env créé par l'applicateur doit disparaître"
         else:
-            assert (app / ".env").read_text(encoding="utf-8") == initial, "état d'avant non restauré"
+            assert (app / ".env").read_text(encoding="utf-8") == initial
+        assert fake.ups == 1, "aucun up de retour arrière quand rien ne tournait avant"
 
 
 def test_bis_json_all_src_fr_in_bis_content_map():
