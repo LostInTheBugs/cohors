@@ -6,7 +6,8 @@ Le conteneur de l'app n'a ni socket Docker ni privilèges (choix de sécurité) 
 que DEMANDER. Ce script, lancé par le timer systemd `cohors-update.timer`, applique.
 
     python3 deploy/apply-update.py            # applique la demande en attente (s'il y en a)
-    python3 deploy/apply-update.py --dry-run  # ne change rien : montre ce qui serait fait
+    python3 deploy/apply-update.py --dry-run  # n'applique rien : ni .env, ni Docker ;
+                                              # met seulement à jour le statut et le journal
 
 Modes :
   - images  (`image:` dans docker-compose.yml) : la version demandée est épinglée
@@ -20,6 +21,10 @@ Modes :
 
 Écrit `data/update-applier.json` (battement de cœur + dernier résultat, lu par le site)
 et journalise dans `data/update.log`.
+
+Le mode `--dry-run` n'applique rien : ni `.env`, ni Docker ; il met seulement à jour le
+statut (`data/update-applier.json`) et le journal (`data/update.log`) de l'updater — le
+panneau d'administration lit ce statut pour afficher « dry-run ok ».
 """
 from __future__ import annotations
 
@@ -178,12 +183,64 @@ def verify_running_version(version: str) -> None:
                                f" — {version} demandée")
 
 
+def running_version() -> str | None:
+    """Version réellement tournée avant la mise à jour : label OCI
+    `org.opencontainers.image.version` des conteneurs `app` et `worker` (mêmes commandes que
+    verify_running_version). Retourne `None` si aucun conteneur ne tourne ou si le label est
+    absent (première installation, image sans label) : on ne peut alors prétendre à aucun
+    retour arrière. Si les deux services divergent déjà, la version de `app` fait référence."""
+    seen: dict[str, str] = {}
+    for service in ("app", "worker"):
+        cid = _docker_stdout(["docker", "compose", "ps", "-q", service])
+        if not cid:
+            continue
+        label = _docker_stdout(["docker", "inspect", "--format",
+                                '{{index .Config.Labels "org.opencontainers.image.version"}}', cid])
+        if label:
+            seen[service] = label
+    if not seen:
+        return None
+    return seen.get("app") or seen.get("worker")
+
+
+def _attach_failure_status(exc: BaseException, message: str) -> None:
+    """Accroche le statut du retour arrière à l'exception d'origine (relancée telle quelle :
+    main() garde la gestion de l'échec) pour que `update-applier.json` dise ce qui tourne
+    vraiment, et le journalise."""
+    try:
+        exc.rollback_status = message   # type: ignore[attr-defined]
+    except Exception:                   # exception exotique sans __dict__ : le log suffit
+        pass
+    log(message)
+
+
+def _restore_after_failed_up(previous_running: str) -> str:
+    """Relance `up` avec le `.env` restauré (les images précédentes sont encore en local,
+    aucun pull nécessaire) puis vérifie que la version précédente tourne vraiment.
+    Retourne le message de statut : réussi, ou ÉCHOUÉ (intervention requise)."""
+    try:
+        run(["docker", "compose", "up", "-d", "--remove-orphans"])
+        verify_running_version(previous_running)
+    except Exception as rollback_exc:
+        return (f"échec, retour à {previous_running} ÉCHOUÉ : intervention requise"
+                f" ({rollback_exc})")
+    return f"échec, retour à {previous_running} réussi"
+
+
 def apply_images(version: str) -> None:
     """Mode images : épingler la version demandée dans `.env` (COHORS_TAG), puis pull + up.
     Sans épinglage, impossible de savoir quelle image tourne ni de revenir en arrière.
-    Le dry-run n'écrit RIEN — il sert justement à voir sans risque : il annonce seulement
-    ce qu'il ferait. Si pull, up ou verify échoue, l'épinglage précédent est restauré puis
-    l'exception est relancée (le statut d'échec reste géré par main())."""
+    Le dry-run n'écrit ni `.env` ni Docker (seuls le statut et le journal de l'updater sont
+    mis à jour par main()) : il annonce seulement ce qu'il ferait.
+
+    Retour arrière (audit 2026-12) : restaurer `.env` n'est que la moitié du travail —
+    l'état qui compte est ce qui TOURNE. La version réellement tournée avant la mise à jour
+    est mémorisée (labels OCI des conteneurs app et worker) en plus de `COHORS_TAG`. Échec
+    pendant `pull` : rien n'a été remplacé, restaurer `.env` suffit. Échec après le début
+    de `up` : `.env` restauré, `docker compose up -d --remove-orphans` relancé, puis la
+    version précédente vérifiée (verify_running_version). Aucune version ne tournait avant
+    (première installation, label absent) : aucun retour arrière n'est prétendu. L'exception
+    d'origine est toujours relancée, avec le statut du retour arrière accroché dessus."""
     if DRY:
         log(f"dry-run : écrirait COHORS_TAG={version} dans .env ; "
             "`docker compose pull` et `up -d` non exécutés")
@@ -191,16 +248,32 @@ def apply_images(version: str) -> None:
     env = APP_DIR / ".env"
     previous = get_env_tag()   # valeur précédente, ou None (absence) : restaurée en cas d'échec
     env_existed = env.exists()
-    set_env_tag(version)
-    try:
-        run(["docker", "compose", "pull"])
-        run(["docker", "compose", "up", "-d", "--remove-orphans"])
-        verify_running_version(version)
-    except Exception:
+    previous_running = running_version()   # ce qui tourne VRAIMENT avant la mise à jour
+
+    def restore_env_file() -> None:
         if env_existed:
             restore_env_tag(previous)
         else:
             env.unlink(missing_ok=True)   # .env créé par l'applicateur : retour à la case départ
+
+    set_env_tag(version)
+    try:
+        run(["docker", "compose", "pull"])
+    except Exception as exc:
+        restore_env_file()
+        _attach_failure_status(exc, "échec pendant pull, rien n'a changé")
+        raise
+    try:
+        run(["docker", "compose", "up", "-d", "--remove-orphans"])
+        verify_running_version(version)
+    except Exception as exc:
+        restore_env_file()
+        if previous_running is None:
+            _attach_failure_status(
+                exc, "échec, aucune version précédente connue (première installation ou"
+                     " label OCI absent) : pas de retour arrière")
+        else:
+            _attach_failure_status(exc, _restore_after_failed_up(previous_running))
         raise
 
 
@@ -287,8 +360,13 @@ def main() -> int:
         else:
             apply_images(version)
     except Exception as exc:  # noqa: BLE001 — on note l'échec, la demande est conservée
-        log(f"ÉCHEC : {exc}")
-        status(result=f"échec : {exc}"[:300], running="", running_at=0, at=time.time())
+        note = getattr(exc, "rollback_status", "")
+        if note:
+            log(f"ÉCHEC : {note} — {exc}")
+            status(result=f"{note} — {exc}"[:300], running="", running_at=0, at=time.time())
+        else:
+            log(f"ÉCHEC : {exc}")
+            status(result=f"échec : {exc}"[:300], running="", running_at=0, at=time.time())
         return 1
     log(f"mise à jour vers {version} terminée")
     if DRY:
