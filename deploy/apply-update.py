@@ -19,6 +19,17 @@ Modes :
   - sources (`build:` dans docker-compose.yml) : archive de la version demandée téléchargée
     depuis GitHub, synchronisée (rsync, hors `.env`/`data/`), puis `up -d --build`.
 
+Retour arrière (mode images) : la version précédemment tournée est DEMANDÉE explicitement
+(`COHORS_TAG=<ancienne>` épinglé dans `.env`, puis `up` ; Compose télécharge l'image si elle
+n'est plus en local, `pull_policy` par défaut = `missing`). Une installation qui suivait
+`:latest` se retrouve donc épinglée sur la version qui tournait vraiment.
+
+Échec réel (hors dry-run) : la demande est renommée `data/update-request.failed.json` — le
+timer ne la reprend pas, une nouvelle demande depuis le panneau est le seul moyen de
+réessayer. Si le retour arrière a ÉCHOUÉ, l'updater passe en état bloqué : il refuse toute
+nouvelle demande jusqu'à ce qu'un admin supprime `data/update-hold` (chemin indiqué dans le
+statut et le README).
+
 Écrit `data/update-applier.json` (battement de cœur + dernier résultat, lu par le site)
 et journalise dans `data/update.log`.
 
@@ -66,6 +77,8 @@ DATA_DIR = data_dir()
 REQ = DATA_DIR / "update-request.json"
 STATUS = DATA_DIR / "update-applier.json"
 LOG = DATA_DIR / "update.log"
+FAILED_REQ = DATA_DIR / "update-request.failed.json"
+HOLD = DATA_DIR / "update-hold"
 REPO = "LostInTheBugs/cohors"
 VERSION_RE = re.compile(r"^\d{4}\.\d{2}\.\d{3}(?:-c\d+)?$")
 DRY = "--dry-run" in sys.argv
@@ -215,16 +228,34 @@ def _attach_failure_status(exc: BaseException, message: str) -> None:
 
 
 def _restore_after_failed_up(previous_running: str) -> str:
-    """Relance `up` avec le `.env` restauré (les images précédentes sont encore en local,
-    aucun pull nécessaire) puis vérifie que la version précédente tourne vraiment.
-    Retourne le message de statut : réussi, ou ÉCHOUÉ (intervention requise)."""
+    """Demande explicitement l'ancienne version : épingle `COHORS_TAG=<previous_running>`
+    dans `.env` puis relance `docker compose up -d --remove-orphans`. Compose télécharge
+    l'image si elle n'est pas en local (`pull_policy` par défaut = `missing`), donc le
+    retour arrière ne dépend pas d'une image `:latest` locale qui pourrait ne plus être
+    celle qui tournait. Conséquence voulue : une installation sur `:latest` se retrouve
+    épinglée sur la version qui tourne vraiment. Vérifie ensuite que cette version tourne
+    vraiment. Retourne le message de statut : réussi (épinglé), ou ÉCHOUÉ (intervention
+    requise, chemin du fichier de déblocage `update-hold` inclus)."""
     try:
+        set_env_tag(previous_running)
         run(["docker", "compose", "up", "-d", "--remove-orphans"])
         verify_running_version(previous_running)
     except Exception as rollback_exc:
         return (f"échec, retour à {previous_running} ÉCHOUÉ : intervention requise"
-                f" ({rollback_exc})")
-    return f"échec, retour à {previous_running} réussi"
+                f" — bloqué, supprimez {HOLD} pour débloquer ({rollback_exc})")
+    return f"échec, retour à {previous_running} réussi, épinglé sur {previous_running}"
+
+
+def _archive_request() -> None:
+    """Écarte la demande après un échec réel : elle est renommée
+    `update-request.failed.json` pour que le timer ne la reprenne pas toutes les 5 minutes.
+    Le panneau ne lit que `update-request.json` : la demande disparaît de « demande en
+    cours », le statut d'échec reste affiché et une nouvelle demande admin est le seul
+    moyen de réessayer."""
+    try:
+        REQ.replace(FAILED_REQ)
+    except FileNotFoundError:
+        pass
 
 
 def apply_images(version: str) -> None:
@@ -237,10 +268,12 @@ def apply_images(version: str) -> None:
     l'état qui compte est ce qui TOURNE. La version réellement tournée avant la mise à jour
     est mémorisée (labels OCI des conteneurs app et worker) en plus de `COHORS_TAG`. Échec
     pendant `pull` : rien n'a été remplacé, restaurer `.env` suffit. Échec après le début
-    de `up` : `.env` restauré, `docker compose up -d --remove-orphans` relancé, puis la
-    version précédente vérifiée (verify_running_version). Aucune version ne tournait avant
-    (première installation, label absent) : aucun retour arrière n'est prétendu. L'exception
-    d'origine est toujours relancée, avec le statut du retour arrière accroché dessus."""
+    de `up` : la version précédente est DEMANDÉE explicitement (`_restore_after_failed_up`
+    épingle `COHORS_TAG=<previous_running>` puis relance `docker compose up -d
+    --remove-orphans`), puis vérifiée (verify_running_version) ; le statut dit « réussi,
+    épinglé sur X ». Aucune version ne tournait avant (première installation, label
+    absent) : `.env` restauré, aucun retour arrière n'est prétendu. L'exception d'origine
+    est toujours relancée, avec le statut du retour arrière accroché dessus."""
     if DRY:
         log(f"dry-run : écrirait COHORS_TAG={version} dans .env ; "
             "`docker compose pull` et `up -d` non exécutés")
@@ -332,10 +365,34 @@ def apply_sources(version: str) -> None:
 
 def main() -> int:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    blocked = ("échec, bloqué : retour arrière échoué, intervention requise"
+               f" — supprimez {HOLD} pour débloquer")
+    if HOLD.exists():
+        if REQ.exists():
+            if not DRY:
+                _archive_request()
+            log(f"bloqué : demande refusée — supprimez {HOLD} pour débloquer")
+            status(result=blocked[:300], running="", running_at=0, blocked=True)
+            return 1
+        if STATS_PASSES:
+            log("bloqué : aucune demande traitée")
+        status(result=blocked[:300], blocked=True)
+        return 0
     if not REQ.exists():
         if STATS_PASSES:            # journal discret : un passage sans demande n'a rien à faire
             log("aucune demande en attente")
-        status(result="attente")
+        prev = {}
+        try:
+            loaded = json.loads(STATUS.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev = loaded
+        except (OSError, ValueError):
+            prev = {}
+        prev_result = str(prev.get("result") or "")
+        if prev_result.startswith(("échec", "bloqué", "version refusée", "demande illisible")):
+            status()                # conserve le dernier échec affiché au panneau
+        else:
+            status(result="attente")
         return 0
     try:
         payload = json.loads(REQ.read_text(encoding="utf-8"))
@@ -359,21 +416,34 @@ def main() -> int:
             apply_sources(version)
         else:
             apply_images(version)
-    except Exception as exc:  # noqa: BLE001 — on note l'échec, la demande est conservée
+    except Exception as exc:  # noqa: BLE001 — échec noté, pas de relance automatique
         note = getattr(exc, "rollback_status", "")
         if note:
+            rollback_failed = "ÉCHOUÉ" in note
+            if rollback_failed:
+                try:
+                    HOLD.write_text(json.dumps(
+                        {"at": time.time(), "version": version, "note": note},
+                        ensure_ascii=False), encoding="utf-8")
+                except OSError as hold_exc:
+                    note = f"{note} (écriture de {HOLD} impossible : {hold_exc})"
             log(f"ÉCHEC : {note} — {exc}")
-            status(result=f"{note} — {exc}"[:300], running="", running_at=0, at=time.time())
+            status(result=f"{note} — {exc}"[:300], running="", running_at=0,
+                   at=time.time(), failed=version, blocked=rollback_failed)
         else:
             log(f"ÉCHEC : {exc}")
-            status(result=f"échec : {exc}"[:300], running="", running_at=0, at=time.time())
+            status(result=f"échec : {exc}"[:300], running="", running_at=0,
+                   at=time.time(), failed=version)
+        if not DRY:
+            _archive_request()      # le timer ne reprendra pas la demande tout seul
         return 1
     log(f"mise à jour vers {version} terminée")
     if DRY:
         status(result="dry-run ok", running="")
     else:
         REQ.unlink(missing_ok=True)
-        status(applied=version, at=time.time(), result="ok", running="")
+        status(applied=version, at=time.time(), result="ok", running="",
+               failed="", blocked=False)
     return 0
 
 

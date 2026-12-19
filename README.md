@@ -349,9 +349,21 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   `.env` (the compose file reads `${COHORS_TAG:-latest}`), pull the new images, then verify after
   the restart that the running containers actually carry the requested version (OCI label
   `org.opencontainers.image.version`) — a mismatch is reported as a failure, so the panel can
-  never claim a version that is not running. To roll back, set `COHORS_TAG` to an earlier release
-  in `.env`, then `docker compose up -d`. Source-based ones download the requested release
-  tarball and rebuild.
+  never claim a version that is not running. To roll back after a failure, the updater
+  explicitly asks for the previous version instead of hoping it is still around: it pins
+  `COHORS_TAG=<previous version>` in `.env`, runs `docker compose up -d --remove-orphans`
+  (Docker Compose's default `pull_policy` is `missing`, so a missing image is pulled again)
+  and verifies that version is really running. The status reports "… réussi, épinglé sur X":
+  an installation that used to follow `:latest` ends up pinned to the release that was
+  actually running. When no previous version is known (first install, missing OCI label),
+  `.env` is restored and no rollback is claimed. A failed update is never retried
+  automatically: the request is moved to `update-request.failed.json`, the admin panel stops
+  showing a pending request, and a new request from the panel is the only way to try again
+  (auto-apply also stops re-requesting a version whose last attempt failed). If the rollback
+  itself fails, the updater enters a blocked state and refuses every new request until an
+  administrator deletes the hold file `<DATA_DIR>/update-hold` (the exact path is shown in
+  the panel status message), then deposits a new request. Source-based ones download the
+  requested release tarball and rebuild.
   Without the timer, the 🔎 check still works and the request simply waits (the panel says the
   updater is not installed).
 - Each Cohors release pins a dated SimulationCraft build. The worker pre-pulls it on start; set SIMC_IMAGE to override it. Maintainers update the pin with `python3 tools/bump_simc.py` (`--dry-run` to preview).
