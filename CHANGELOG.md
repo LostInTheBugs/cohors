@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.003 - 2026-12-19
+
+### Fixed
+
+- When an update fails, the rollback now explicitly restarts the previous version instead of
+  assuming it is still around: the previous version is pinned in `.env` and Cohors checks that
+  it is really the one running. For you: a guild that followed `latest` discovers it is now
+  pinned on the version it was actually running, the panel says "rollback succeeded, pinned
+  on X", and you finally know which version is live.
+- A failed update is no longer retried on its own every five minutes, nor by automatic
+  updates: the failed request is set aside, the panel stops showing a pending update, and
+  nothing is tried again until an administrator submits a new request from the panel. For
+  you: a broken release can no longer keep retrying over the guild site by itself — you
+  decide when to try again, and automatic updates leave a version alone once it has failed.
+- If the rollback itself fails, all updates are blocked until an administrator deletes the
+  file `data/update-hold` (the exact path is shown in the update panel), then submits a new
+  request. For you: no update can be started while the site is in a known-bad state, and the
+  panel tells you exactly which file to remove to unblock it.
+
 ## 2026.12.002 - 2026-12-19
 
 ### Fixed
