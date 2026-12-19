@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.002 - 2026-12-19
+
+### Fixed
+
+- When an update fails, Cohors now returns to the previous version by itself and verifies
+  it. If the new version does not come up, the update tool restores the previous
+  configuration, restarts the previous version, and checks the version actually running
+  (the containers' version label, app and worker) — the rollback is confirmed on what is
+  running, not on what was requested. Each outcome is reported separately: succeeded,
+  failed with manual intervention required (the rollback did not come up either), nothing
+  changed (the image pull failed), or no previous version to return to.
+- The update panel now says clearly when a rollback failed and the guild site needs manual
+  intervention, instead of reporting a generic failure.
+
+### Changed
+
+- Test mode (dry run) documentation clarified: a dry run only writes a status and a log
+  entry; it changes neither `.env` nor the containers.
+- Image updates proposed by Dependabot are limited to patch and digest updates; version
+  jumps of the base image are ignored.
+
 ## 2026.12.001 - 2026-12-17
 
 ### Security
