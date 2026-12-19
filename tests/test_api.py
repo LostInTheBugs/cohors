@@ -1009,11 +1009,15 @@ class _FakeDocker:
       `partial_up` : le premier up ne bascule que l'app (worker resté sur l'ancienne) ;
       `fail_rollback_up` : le second up lève ; `rollback_noop` : le second up ne change rien
       (ancienne image absente en local, par exemple).
+    - `latest_version` : version que le tag `latest` (absent de `.env`) désigne dans le
+      dépôt local — permet de modéliser un `:latest` local qui N'EST PAS la version qui
+      tournait (le retour arrière doit redemander explicitement l'ancienne).
     (Audit 2026-12 : les tests de rollback doivent porter sur l'état final du système,
     ce qui tourne, pas seulement sur le fichier .env.)"""
 
     def __init__(self, app, running=None, *, fail_pull=False, fail_up=False,
-                 partial_up=False, fail_rollback_up=False, rollback_noop=False):
+                 partial_up=False, fail_rollback_up=False, rollback_noop=False,
+                 latest_version="latest"):
         self.app = app
         self.running = dict(running or {})
         self.fail_pull = fail_pull
@@ -1021,6 +1025,7 @@ class _FakeDocker:
         self.partial_up = partial_up
         self.fail_rollback_up = fail_rollback_up
         self.rollback_noop = rollback_noop
+        self.latest_version = latest_version
         self.pulls = 0
         self.ups = 0
 
@@ -1046,11 +1051,13 @@ class _FakeDocker:
             self.ups += 1
             if self.ups == 1 and self.fail_up:
                 raise RuntimeError("up échoué (faux Docker)")
-            if self.ups > 1 and self.fail_rollback_up:
+            if self.ups == 2 and self.fail_rollback_up:
                 raise RuntimeError("up de retour arrière échoué (faux Docker)")
-            if self.ups > 1 and self.rollback_noop:
+            if self.ups == 2 and self.rollback_noop:
                 return
             tag = self._env_tag()
+            if tag == "latest":
+                tag = self.latest_version
             if self.ups == 1 and self.partial_up:
                 self.running["app"] = tag          # app basculée, worker resté en arrière
             else:
@@ -1165,7 +1172,10 @@ def test_update_rollback_failure_status_written_by_main(tmp_path, monkeypatch):
     assert mod.main() == 1
     st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
     assert st["result"].startswith("échec, retour à 2099.01.001 ÉCHOUÉ : intervention requise"), st
-    assert mod.REQ.exists(), "en échec, la demande est conservée"
+    assert "bloqué" in st["result"] and str(mod.HOLD) in st["result"], st
+    assert mod.HOLD.exists(), "un retour arrière ÉCHOUÉ crée le fichier de blocage"
+    assert not mod.REQ.exists(), "en échec, la demande est écartée (pas de relance automatique)"
+    assert mod.FAILED_REQ.exists(), "la demande en échec est archivée"
     assert fake.running == {"app": "2099.04.005", "worker": "2099.01.001"}
 
 
@@ -1192,6 +1202,112 @@ def test_update_first_install_failure_does_not_claim_rollback(tmp_path, monkeypa
         else:
             assert (app / ".env").read_text(encoding="utf-8") == initial
         assert fake.ups == 1, "aucun up de retour arrière quand rien ne tournait avant"
+
+
+def test_update_rollback_pins_previous_version_even_if_local_latest_differs(tmp_path, monkeypatch):
+    """Le :latest local ne correspond PAS à la version qui tournait : le retour arrière
+    épingle COHORS_TAG=<ancienne> dans .env et redemande explicitement cette version
+    (Compose pull_policy « missing ») au lieu de relancer :latest. (Audit 2026-12, 3e.)"""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "rollback-explicit",
+        running={"app": "2099.01.001", "worker": "2099.01.001"},
+        partial_up=True, latest_version="2099.04.005")
+    (app / ".env").write_text("PORT=8031\n", encoding="utf-8")   # aucun tag épinglé
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    assert fake.ups == 2
+    assert fake.running == {"app": "2099.01.001", "worker": "2099.01.001"}
+    text = (app / ".env").read_text(encoding="utf-8")
+    assert "COHORS_TAG=2099.01.001" in text
+    assert "COHORS_TAG=2099.04.005" not in text
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith(
+        "échec, retour à 2099.01.001 réussi, épinglé sur 2099.01.001"), st
+
+
+def test_update_failure_with_successful_rollback_is_not_retried(tmp_path, monkeypatch):
+    """Échec avec retour arrière réussi : la demande est archivée et un second passage de
+    main() ne relance ni pull ni up ; le statut d'échec reste affiché. (Audit 2026-12, 3e.)"""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "no-retry",
+        running={"app": "2099.01.001", "worker": "2099.01.001"}, partial_up=True)
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    assert fake.pulls == 1 and fake.ups == 2
+    assert not mod.REQ.exists() and mod.FAILED_REQ.exists()
+    assert not mod.HOLD.exists()
+    before = json.loads(mod.STATUS.read_text(encoding="utf-8"))["result"]
+
+    assert mod.main() == 0
+    assert fake.pulls == 1 and fake.ups == 2, "aucun nouveau pull/up au passage suivant"
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"] == before, st
+
+
+def test_update_rollback_failure_creates_hold_and_blocks_until_file_removed(tmp_path, monkeypatch):
+    """Retour arrière ÉCHOUÉ : update-hold créé (chemin dans le statut), toute nouvelle
+    demande est refusée sans toucher Docker ; après suppression du fichier, une nouvelle
+    demande est traitée. (Audit 2026-12, 3e.)"""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "hold",
+        running={"app": "2099.01.001", "worker": "2099.01.001"},
+        partial_up=True, rollback_noop=True)
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    assert mod.HOLD.exists()
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert "ÉCHOUÉ" in st["result"] and "bloqué" in st["result"], st
+    assert str(mod.HOLD) in st["result"], st
+    assert not mod.REQ.exists() and mod.FAILED_REQ.exists()
+    mixed = (fake.pulls, fake.ups, dict(fake.running))
+
+    # (b) nouvelle demande pendant le blocage : refusée, aucun Docker sollicité
+    mod.REQ.write_text(json.dumps({"version": "2099.05.001", "by": "admin"}), encoding="utf-8")
+    assert mod.main() == 1
+    assert (fake.pulls, fake.ups, fake.running) == mixed
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert "bloqué" in st["result"] and str(mod.HOLD) in st["result"], st
+    assert not mod.REQ.exists(), "demande refusée pendant le blocage"
+
+    # (c) déblocage (suppression du fichier) puis nouvelle demande : traitée
+    mod.HOLD.unlink()
+    mod.REQ.write_text(json.dumps({"version": "2099.05.001", "by": "admin"}), encoding="utf-8")
+    assert mod.main() == 0
+    assert fake.running == {"app": "2099.05.001", "worker": "2099.05.001"}
+    assert "COHORS_TAG=2099.05.001" in (app / ".env").read_text(encoding="utf-8")
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"] == "ok" and st.get("applied") == "2099.05.001", st
+    assert not mod.HOLD.exists() and not mod.REQ.exists()
+
+
+def test_upd_tick_auto_apply_does_not_retry_failed_version_or_when_hold(monkeypatch):
+    """L'application automatique ne redépose pas de demande pour une version dont la
+    dernière tentative a échoué, ni tant que le fichier update-hold existe."""
+    c = _admin_client("upd-admin5@test.local", "10.99.40.6")
+    c.post("/api/admin/updates", json={"values": {"upd_check_h": "0", "upd_apply_auto": "1"}})
+    monkeypatch.setattr(UPD, "_upd_latest_release",
+                        lambda: {"version": "2099.07.007", "published_at": "", "url": ""})
+    UPD._upd_run_check()
+    try:
+        UPD._UPD_APPLIER.write_text(json.dumps({
+            "result": "échec, retour à 2099.01.001 réussi, épinglé sur 2099.01.001",
+            "failed": "2099.07.007", "seen_at": time.time()}), encoding="utf-8")
+        UPD._upd_tick()
+        assert not UPD._UPD_REQUEST.exists(), "pas de nouvelle demande auto après un échec"
+        UPD._UPD_APPLIER.write_text(json.dumps({"result": "ok", "seen_at": time.time()}),
+                                    encoding="utf-8")
+        UPD._UPD_HOLD.write_text("hold", encoding="utf-8")
+        UPD._upd_tick()
+        assert not UPD._UPD_REQUEST.exists(), "pas de demande auto pendant le blocage"
+    finally:
+        UPD._UPD_HOLD.unlink(missing_ok=True)
+        UPD._UPD_REQUEST.unlink(missing_ok=True)
+        c.post("/api/admin/updates", json={"values": {"upd_apply_auto": "0"}})
 
 
 def test_bis_json_all_src_fr_in_bis_content_map():

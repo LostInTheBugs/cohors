@@ -21,6 +21,7 @@ UPD_CHECK_VALUES = (0, 6, 12, 24, 48, 168)          # heures entre deux vérific
 UPD_DEFAULTS = {"upd_check_h": "24", "upd_apply_auto": "0"}
 _UPD_REQUEST = DATA_DIR / "update-request.json"
 _UPD_APPLIER = DATA_DIR / "update-applier.json"
+_UPD_HOLD = DATA_DIR / "update-hold"
 
 
 def _upd_rows() -> dict:
@@ -121,7 +122,8 @@ def _upd_state() -> dict:
                     "applied_at": float(app.get("at") or 0),
                     "result": str(app.get("result") or ""),
                     "running": str(app.get("running") or ""),
-                    "running_at": float(app.get("running_at") or 0)},
+                    "running_at": float(app.get("running_at") or 0),
+                    "failed": str(app.get("failed") or "")},
         "settings": {"upd_check_h": check_h,
                      "upd_apply_auto": _upd_conf("upd_apply_auto") == "1"},
         "sims_busy": _upd_sims_busy(),
@@ -164,6 +166,13 @@ def _upd_tick() -> None:
     if due:
         st = _upd_run_check()
     if st["available"] and st["settings"]["upd_apply_auto"] and not st["request"]:
+        if _UPD_HOLD.exists():
+            _job_status_set("update", detail="mise à jour bloquée — intervention requise (update-hold)")
+            return
+        if str(st["applier"].get("failed") or "") == st["latest"]["version"]:
+            _job_status_set("update",
+                            detail=f"mise à jour {st['latest']['version']} en échec — nouvelle demande manuelle requise")
+            return
         if _upd_sims_busy():
             _job_status_set("update", detail="mise à jour en attente — simulation en cours")
             return
