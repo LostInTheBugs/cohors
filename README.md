@@ -449,18 +449,18 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   - **Joining the beta from 2026.12.005 or older (first time)**: a host updater already
     installed cannot be changed from the app (by design — the app has no access to the host).
     Instances still on 2026.12.005 run an updater that refuses `-bN` versions and does not
-    update itself. From 2026.12.006-b2 on, the updater replaces itself after every successful
+    update itself. From 2026.12.006-b3 on, the updater replaces itself after every successful
     update with the copy frozen on the tag that was just applied; that self-update is what
     fixes this for good, but it cannot reach an updater that predates it. So run this ONE
     command once, on the host, from any directory (it finds the updater folder through the
     systemd unit):
 
     ```sh
-    d=$(systemctl show -p WorkingDirectory --value cohors-update.service); d=${d:-/opt/cohors}; cd "$d" && cp deploy/apply-update.py deploy/apply-update.py.bak && curl -fsSL -o deploy/apply-update.py.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b2/deploy/apply-update.py && python3 -m py_compile deploy/apply-update.py.new && mv deploy/apply-update.py.new deploy/apply-update.py
+    d=$(systemctl show -p WorkingDirectory --value cohors-update.service); d=${d:-/opt/cohors}; cd "$d" && cp deploy/apply-update.py deploy/apply-update.py.bak && curl -fsSL -o deploy/apply-update.py.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b3/deploy/apply-update.py && python3 -m py_compile deploy/apply-update.py.new && mv deploy/apply-update.py.new deploy/apply-update.py
     ```
 
     It keeps the old script as `deploy/apply-update.py.bak`, downloads the updater frozen on
-    the `2026.12.006-b2` tag, checks that it compiles and only then replaces it (the `&&`
+    the `2026.12.006-b3` tag, checks that it compiles and only then replaces it (the `&&`
     chain stops at the first failure, leaving the old script in place). Then open
     **Settings → Administration → Updates**: if the host updater is too old for the beta
     channel, a banner shows this same command; pick **Beta** in the channel selector and
@@ -468,7 +468,7 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
     itself up to date with each update, so this manual step happens at most once.
   - **Going back to stable after a beta**: pick **Stable** in the same panel. Nothing moves
     backwards: the instance waits for the next stable newer than the version it runs (the
-    `2026.12.006` stable for the `2026.12.006-b2` beta) and offers it when published.
+    `2026.12.006` stable for the `2026.12.006-b3` beta) and offers it when published.
     Returning to an OLDER stable (2026.12.005) is not automatic: the beta migrated the
     database (loot history keys now carry the realm), so it needs a backup restore —
     **Settings → Administration → Backup & restore** with the database backup taken before

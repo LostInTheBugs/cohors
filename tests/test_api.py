@@ -620,7 +620,7 @@ def test_upd_tick_auto_apply_respects_sims(monkeypatch):
 
 def test_upd_vtuple_orders_beta_and_corrective_versions():
     vt = UPD._upd_vtuple
-    ordered = ["2026.12.005", "2026.12.006-b1", "2026.12.006-b2", "2026.12.006-b9",
+    ordered = ["2026.12.005", "2026.12.006-b1", "2026.12.006-b3", "2026.12.006-b9",
                "2026.12.006-b10", "2026.12.006", "2026.12.006-c1", "2026.12.006-c2",
                "2026.12.006-c10", "2026.12.007-b1"]
     for a, b in zip(ordered, ordered[1:]):
@@ -3890,7 +3890,7 @@ def test_upd_state_detects_host_updater_too_old_and_page_shows_banner():
     assert st["applier"]["installed"] is True
     assert st["applier"]["updater_version"] == ""
     assert st["updater_too_old"] is True
-    assert st["updater_min_version"] == "2026.12.006-b2"
+    assert st["updater_min_version"] == "2026.12.006-b3"
     # version publiée trop ancienne, ou b1 (accepte -bN mais pas d'auto-mise à jour)
     for old in ("2026.12.005", "2026.12.006-b1"):
         UPD._UPD_APPLIER.write_text(json.dumps(
@@ -3898,7 +3898,7 @@ def test_upd_state_detects_host_updater_too_old_and_page_shows_banner():
             encoding="utf-8")
         assert c.get("/api/admin/updates").json()["state"]["updater_too_old"] is True, old
     # à jour (b2 ou plus récent) : pas de bandeau
-    for ok in ("2026.12.006-b2", "2026.12.006", "2026.12.007-b1"):
+    for ok in ("2026.12.006-b3", "2026.12.006", "2026.12.007-b1"):
         UPD._UPD_APPLIER.write_text(json.dumps(
             {"seen_at": time.time(), "result": "attente", "updater_version": ok}),
             encoding="utf-8")
@@ -3912,7 +3912,7 @@ def test_upd_state_detects_host_updater_too_old_and_page_shows_banner():
     # la page porte le bandeau, la commande figée sur le tag b2 et l'explication stable
     html = (SRC_DIR / "app/static/settings.html").read_text(encoding="utf-8")
     assert 'id="upd-updater-banner"' in html
-    assert "https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b2/deploy/apply-update.py" in html
+    assert "https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b3/deploy/apply-update.py" in html
     assert "Updater de l'hôte trop ancien pour le canal bêta" in html
     assert "2026.12.006 pour cette bêta" in html and 'id="upd-go-backup"' in html
 
@@ -3924,7 +3924,7 @@ def test_readme_updater_command_replaces_script_with_checks(tmp_path):
             if l.strip().startswith("d=$(systemctl show -p WorkingDirectory")]
     assert len(cmds) == 1, cmds
     cmd = cmds[0]
-    assert "https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b2/deploy/apply-update.py" in cmd
+    assert "https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b3/deploy/apply-update.py" in cmd
     install = tmp_path / "cohors"
     (install / "deploy").mkdir(parents=True)
     target = install / "deploy/apply-update.py"

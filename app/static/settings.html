@@ -114,7 +114,7 @@
   .usbar { display:block; height:6px; border-radius:99px; background:var(--line); overflow:hidden; }
   .usbar i { display:block; height:100%; background:var(--acc2); }
 </style>
-<link rel="stylesheet" href="/static/theme.css?v=2026.12.006-b2">
+<link rel="stylesheet" href="/static/theme.css?v=2026.12.006-b3">
 </head>
 <body class="wb">
 <div class="wrap">
@@ -537,11 +537,11 @@
 
   <footer><span id="ver"></span> · Moteur : SimulationCraft · Outil non affilié à Blizzard Entertainment</footer>
 </div>
-<script src="/static/nav.js?v=2026.12.006-b2"></script>
-<script src="/static/branding.js?v=2026.12.006-b2"></script>
-<script src="/static/i18n.js?v=2026.12.006-b2"></script>
-<script src="/static/esc.js?v=2026.12.006-b2"></script>
-<script src="/static/common.js?v=2026.12.006-b2"></script>
+<script src="/static/nav.js?v=2026.12.006-b3"></script>
+<script src="/static/branding.js?v=2026.12.006-b3"></script>
+<script src="/static/i18n.js?v=2026.12.006-b3"></script>
+<script src="/static/esc.js?v=2026.12.006-b3"></script>
+<script src="/static/common.js?v=2026.12.006-b3"></script>
 <script>
 const jget = async (u) => { const r = await fetch(u); const j = await r.json().catch(() => ({}));
   if (!r.ok) { const err = new Error(j.detail || "Erreur API"); err.status = r.status; throw err; } return j; };
@@ -985,9 +985,9 @@ $("#mail-test").addEventListener("click", async () => {
 });
 
 // ---- Mises à jour de l'application ----
-// Commande unique quand l'updater de l'hôte est trop ancien (figée sur le tag 2026.12.006-b2 :
+// Commande unique quand l'updater de l'hôte est trop ancien (figée sur le tag 2026.12.006-b3 :
 // un script déjà installé sur l'hôte ne peut pas être changé à distance).
-const UPD_UPDATER_CMD = 'd=$(systemctl show -p WorkingDirectory --value cohors-update.service); d=${d:-/opt/cohors}; cd "$d" && cp deploy/apply-update.py deploy/apply-update.py.bak && curl -fsSL -o deploy/apply-update.py.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b2/deploy/apply-update.py && python3 -m py_compile deploy/apply-update.py.new && mv deploy/apply-update.py.new deploy/apply-update.py';
+const UPD_UPDATER_CMD = 'd=$(systemctl show -p WorkingDirectory --value cohors-update.service); d=${d:-/opt/cohors}; cd "$d" && cp deploy/apply-update.py deploy/apply-update.py.bak && curl -fsSL -o deploy/apply-update.py.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b3/deploy/apply-update.py && python3 -m py_compile deploy/apply-update.py.new && mv deploy/apply-update.py.new deploy/apply-update.py';
 function updRender(st) {
   const ap = st.applier || {};
   $("#upd-cur").textContent = "v" + st.current;

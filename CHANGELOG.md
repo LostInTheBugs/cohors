@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.006-b3 - 2026-12-20
+
+Beta pre-release. The stable 2026.12.006 will ship the same code once this beta has been
+validated in game.
+
+### Added
+
+- A personal "Tonight / To do" card now sits at the top of the dashboard, fed by a single
+  request: it shows the next raid with its countdown in days and your answer, then what to
+  do, in order — answer the next raid (the button signs you up as available), prepare the
+  characters with missing enchants or empty sockets (one line per character, at most two,
+  then "+N more"), refresh a SimC profile older than 7 days (or missing), and order a
+  wishlist item a guild crafter can make. When nothing needs doing it says so in one line
+  ("Everything is ready" or "No raid planned"), and an account without a linked character is
+  invited to link one. All texts are translated in French and English. For you: on a raid
+  evening, one glance at the dashboard tells you whether you are signed up, whether your
+  character is ready and what to do next, without reading every card.
+- The card refreshes on its own through the shared polling helper (paused while the tab is
+  hidden), and its buttons are full-width on mobile, at least 40 px high. For you: the same
+  check works on a phone between two pulls.
+
+### Changed
+
+- Every query behind the personal card is index-backed (latest profile or simulation per
+  account, wishlist items a crafter can make), so it answers in milliseconds even with
+  several linked characters. For you: the dashboard stays fast as your roster of alts grows.
+
 ## 2026.12.006-b2 - 2026-12-20
 
 Beta pre-release. The stable 2026.12.006 will ship the same code once this beta has been
