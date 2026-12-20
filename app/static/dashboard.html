@@ -134,6 +134,7 @@
 <script src="/static/i18n.js?v=2026.12.005"></script>
 <script src="/static/esc.js?v=2026.12.005"></script>
 <script src="/static/common.js?v=2026.12.005"></script>
+<script src="/static/polling.js?v=2026.12.005"></script>
 <script>
 // ---- 👋 Guide d'accueil : personnages + main, wishlist, addon (/api/me/onboarding) ----
 async function loadWelcome() {
@@ -231,7 +232,10 @@ const parseColor = (p) => p == null ? "var(--mut)" : p >= 100 ? "#e5cc80" : p >=
         '</b> <span style="color:var(--mut);">—</span> ' + esc(g.names.join(", ")) + '</div>').join("");
     } catch (e) { $("#vcount").textContent = "—"; $("#vnames").textContent = ""; }
   };
-  loadVoice(); setInterval(loadVoice, 60000);
+  Polling.create({
+    run: async () => { await loadVoice(); return true; },
+    interval: 60000,
+  }).start();
 
   // mouvements + taille du roster
   let membersTxt = "";

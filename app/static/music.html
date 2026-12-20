@@ -144,6 +144,7 @@
 <script src="/static/branding.js?v=2026.12.005"></script>
 <script src="/static/i18n.js?v=2026.12.005"></script>
 <script src="/static/common.js?v=2026.12.005"></script>
+<script src="/static/polling.js?v=2026.12.005"></script>
 <script>
 const jget = async (u) => { const r = await fetch(u); const j = await r.json().catch(() => ({}));
   if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
@@ -169,6 +170,8 @@ let lastTrack = null;
 let dragging = false;
 
 
+let musicPlaying = false;
+
 async function refresh() {
   try {
     const st = await jget("/api/music/status");
@@ -186,8 +189,11 @@ async function refresh() {
     $("#btn-shuffle").classList.toggle("on", !!m.shuffle);
     $("#btn-loop").classList.toggle("on", !!m.loop);
     $("#btn-play").disabled = !st.track;
+    musicPlaying = !!(st.connected && st.playing);
+    return true;
   } catch (e) {
     $("#state").textContent = "⚠️ Bot injoignable"; $("#state").className = "badge";
+    return false;
   }
 }
 
@@ -312,7 +318,10 @@ const $$ = (sel, t, color) => { const e = $(sel); e.textContent = t || ""; e.sty
   try { const me = await jget("/api/me"); $("#who").textContent = me.name || me.email; } catch (e) { return; }
   try { const h = await jget("/api/health"); $("#ver").textContent = "v" + h.version; } catch (e) {}
   refresh(); loadTracks(); loadBot();
-  setInterval(refresh, 6000);
+  Polling.create({
+    run: async () => refresh(),
+    interval: () => (musicPlaying ? 5000 : 20000),
+  }).start();
 })();
 </script>
 </body>
