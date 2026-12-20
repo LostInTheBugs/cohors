@@ -2,6 +2,64 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.006-b1 - 2026-12-20
+
+Beta pre-release: everything shipped since 2026.12.005. The stable 2026.12.006 will carry
+exactly the same code once this beta has been validated in game.
+
+### Added
+
+- Characters are now identified by their realm and name everywhere (loot export, loot history,
+  wishlist). The add-on export is now `CohorsLC2` and carries each character's realm: two
+  characters with the same name on two realms no longer overwrite each other or receive each
+  other's wishlist or loot history. For you: nothing changes in how you use it — import the new
+  export as before; add-on 1.17.0 still reads old `CohorsLC1` exports.
+- Old loot history lines without a realm are migrated automatically: a name matching a single
+  known character is attached to that realm; ambiguous names are kept and flagged, never
+  attributed to the wrong character. For you: no loot line is lost.
+- During the transition the Calendar page also offers a clearly labelled old-add-on export
+  (`CohorsLC1`) for officers still on add-on 1.16.1; characters whose name exists on several
+  realms are left out of it (the old add-on cannot tell them apart) and the page says how many
+  were omitted and why. For you: if you have not updated the add-on yet, you can still paste a
+  loot export today, and you are told which characters were skipped instead of getting
+  someone else's wishlist.
+- Beta update channel: the Updates panel now has a channel selector — Stable (production)
+  (default) or Beta — saved as a setting. On Beta an instance also sees pre-releases
+  (`2026.12.006-b1`, …) and is offered the newest version by version order, pre-releases,
+  stable and corrections alike; on Stable nothing changes. Switching from Beta back to
+  Stable never downgrades: the instance simply waits for a newer stable. For you: the test
+  instance can follow the beta from the panel while every other guild stays on Stable and
+  never sees a beta.
+- A safe manual restore tool (`deploy/restore-update.py`) for source-based installations:
+  it previews the backup first, refuses unsafe or incomplete paths, and only removes the
+  `update-hold` block with `--unhold` after a successful restore. For you: restoring the
+  previous version by hand is a checked command instead of a bare rsync.
+
+### Changed
+
+- Add-on 1.17.0: realm-aware identities (`UnitFullName`/`GetNormalizedRealmName`), realm shown
+  for same-name party members, history lines carry `Name-realm`, SavedVariables migration is
+  idempotent.
+- The Calendar page now states the add-on version required for the default export (1.17.0) and
+  links to the add-on download (`/api/addon`). For you: re-download the add-on from the Guild
+  page to get 1.17.0; if you paste a new-format export into an old add-on it answers « en-tête
+  CohorsLC1 introuvable », which only means the add-on is out of date — do not copy the text
+  again: either download 1.17.0 (Guild page → download the add-on) and import the default
+  export, or use « Export ancien addon (1.16.1, LC1) » on the Calendar page until you update.
+- Pages that poll the server now refresh adaptively: the next request waits for the previous
+  one, polling pauses while the browser tab is hidden and resumes immediately when you come
+  back, and it backs off (up to 60 s) on errors instead of retrying in a tight loop. For you:
+  a background tab no longer hammers the server, and the page catches up as soon as you open it.
+- The simulation list and notifications are backed by indexes on the columns they are queried
+  by (`sims.created`, `notifs(email, created)`): the pages stay fast as history grows. For you:
+  nothing to do, lists simply stop slowing down over time.
+
+### Fixed
+
+- The add-on CI step now fails when a Lua scenario fails (the pipeline's exit code was that of
+  its last command, so a broken export could pass green). For you: a broken add-on is caught
+  before release instead of reaching the Guild page.
+
 ## 2026.12.005 - 2026-12-20
 
 ### Fixed
