@@ -411,6 +411,58 @@ def test_workflow_actions_pinned_by_sha():
             assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref), f"{wf.name}: {ref} non épinglé"
 
 
+def _workflow_run_blocks(text):
+    """Blocs « run: » d'un workflow (forme bloc « | » ou commande sur une ligne)."""
+    out = []
+    for m in re.finditer(r"^([ \t]*)run:[ \t]*(.*)$", text, re.M):
+        indent, rest = len(m.group(1)), m.group(2).strip()
+        nl = text.find("\n", m.end())
+        if nl == -1:
+            nl = len(text)
+        if rest not in ("|", "|-", ">", ">-"):
+            out.append(rest)
+            continue
+        body, pos = [], nl + 1
+        while pos < len(text):
+            end = text.find("\n", pos)
+            if end == -1:
+                end = len(text)
+            line = text[pos:end]
+            if line.strip() and (len(line) - len(line.lstrip())) <= indent:
+                break
+            body.append(line)
+            pos = end + 1
+        out.append("\n".join(body))
+    return out
+
+
+def test_workflow_run_steps_do_not_swallow_exit_codes():
+    """Une CI verte n'a de valeur que si l'étape échoue quand la commande échoue.
+    Le shell par défaut de GitHub Actions (Linux) est « bash -e {0} », SANS pipefail :
+    le code de retour d'un pipeline est celui de sa DERNIÈRE commande. Toute étape qui
+    contient un pipe doit donc poser « set -euo pipefail » (et shell: bash)."""
+    for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for block in _workflow_run_blocks(wf.read_text(encoding="utf-8")):
+            code = "\n".join(ln.split("#", 1)[0] for ln in block.splitlines())
+            has_pipe = re.search(r"(?<!\|)\|(?![|])", code)
+            if has_pipe:
+                assert "set -euo pipefail" in code, f"{wf.name} : pipe sans pipefail dans {block!r}"
+
+
+def test_addon_harness_step_fails_on_scenario_error():
+    """Le harnais Lua sort avec 1 quand un scénario échoue ; l'étape CI ne doit pas avaler
+    ce code (vécu : « lua5.1 tools/addon-harness.lua | tail -1 » → CI toujours verte)."""
+    text = (ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8")
+    blocks = [b for b in _workflow_run_blocks(text) if "addon-harness.lua" in b]
+    assert len(blocks) == 1, "étape du harnais introuvable"
+    assert "| tail" not in blocks[0] and "|tail" not in blocks[0]
+    assert "set -euo pipefail" in blocks[0]
+    assert re.search(r"^\s+shell:\s*bash\s*$", text, re.M)
+    for sc in ("full", "calendar", "apifail", "noprofs", "slash", "legacy", "openbtn",
+               "noapi", "closemid", "unreadable", "logout", "wishlist", "loot"):
+        assert sc in blocks[0], f"scénario {sc} absent de l'étape CI"
+
+
 def test_readme_install_commands_pinned_and_safe():
     """Les commandes d'installation du README sont figées sur VERSION (jamais main)
     et refusent d'écraser une installation existante."""

@@ -21,8 +21,16 @@ jobs:
       - name: Install lua5.1
         run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.1
       - name: Add-on harness (offline, lua5.1, sans os/io)
+        # shell: bash (et non le shell par défaut « bash -e {0} », sans pipefail) : un scénario
+        # qui échoue doit faire échouer l'étape. Le harnais sort avec 1 en cas d'échec ; un
+        # « | tail -1 » avalaît ce code et la CI restait verte.
+        shell: bash
         run: |
-          for sc in full calendar apifail noprofs slash legacy openbtn noapi closemid unreadable logout wishlist loot; do COHORS_SCENARIO=$sc lua5.1 tools/addon-harness.lua | tail -1; done
+          set -euo pipefail
+          for sc in full calendar apifail noprofs slash legacy openbtn noapi closemid unreadable logout wishlist loot; do
+            echo "=== scénario $sc ==="
+            COHORS_SCENARIO=$sc lua5.1 tools/addon-harness.lua
+          done
       - name: Run tests
         run: python -m pytest -q
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
