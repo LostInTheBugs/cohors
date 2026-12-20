@@ -12,12 +12,14 @@ services:
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect("/run/cohors/simworker.sock"); s.close()']
-      interval: 30s
+      # Sonde toutes les 5 s (au lieu de 30 s) pour que `up --wait` voie vite un service
+      # sain. Pas de `start_interval` : refusé par les Engine < 25 / Compose < v2.20
+      # (mesuré en vrai : Engine 24.0.9 + Compose v2.29.1 → `up` échoue, Engine 20.10.24
+      # + Compose v2.17.3 → validation refusée).
+      interval: 5s
       timeout: 10s
       retries: 3
       start_period: 10s
-      # Probes rapprochées pendant start_period (Docker Engine 25.0+, Compose v2.20+).
-      start_interval: 2s
     volumes:
       # Le socket Docker n'est monté QUE ici.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -51,12 +53,12 @@ services:
       - worker
     healthcheck:
       test: ["CMD", "python", "-c", 'import os,urllib.request,sys; sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:"+os.environ.get("PORT","8030")+"/api/health", timeout=5).status == 200 else 1)']
-      interval: 30s
+      # Sonde toutes les 5 s (au lieu de 30 s) pour que `up --wait` voie vite un service
+      # sain. Pas de `start_interval` : refusé par les Engine < 25 / Compose < v2.20.
+      interval: 5s
       timeout: 10s
       retries: 3
       start_period: 20s
-      # Probes rapprochées pendant start_period (Docker Engine 25.0+, Compose v2.20+).
-      start_interval: 2s
     env_file: [.env]
     extra_hosts:
       # La passerelle vocale (WebSpeak) tourne sur l'hôte en réseau hôte :

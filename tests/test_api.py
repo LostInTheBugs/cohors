@@ -1376,6 +1376,236 @@ def test_update_refuses_compose_without_wait_before_any_action(tmp_path, monkeyp
     assert not mod.HOLD.exists()
 
 
+_COMPOSE_SRC = ("services:\n  app:\n    build: .\n  worker:\n    build:\n"
+                "      context: .\n")
+
+
+class _FakeSourcesDocker:
+    """Faux Docker + faux rsync pour le mode sources (aucun sous-processus, aucun réseau) :
+    la version « tournée » est le contenu de VERSION dans APP_DIR au moment du `up` ;
+    `up_cmds` garde les commandes up (doivent porter --build, --wait et --wait-timeout) ;
+    `unhealthy_versions` modélise une version dont les services restent « unhealthy » ;
+    `fail_rollback_up` fait échouer le second up (celui du retour arrière).
+    rsync est simulé : copie des fichiers de src vers dst en respectant --exclude/--delete."""
+
+    def __init__(self, app, *, supports_wait=True, unhealthy_versions=(),
+                 fail_rollback_up=False):
+        self.app = app
+        self.supports_wait = supports_wait
+        self.unhealthy_versions = set(unhealthy_versions)
+        self.fail_rollback_up = fail_rollback_up
+        self.running = {}
+        self.health = {}
+        self.ups = 0
+        self.up_cmds = []
+        self.rsync_cmds = []
+
+    def _tree_version(self):
+        try:
+            return (self.app / "VERSION").read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def _rsync(self, cmd):
+        import shutil as _sh
+        args = list(cmd[1:])
+        delete = "--delete" in args
+        excludes, positional = [], []
+        i = 0
+        while i < len(args):
+            if args[i] == "--delete":
+                i += 1
+            elif args[i] == "--exclude":
+                excludes.append(args[i + 1].rstrip("/"))
+                i += 2
+            else:
+                positional.append(args[i])
+                i += 1
+        src, dst = Path(positional[-2]), Path(positional[-1])
+
+        def excluded(rel):
+            return any(rel == ex or rel.startswith(ex + "/") for ex in excludes)
+
+        if delete and dst.exists():
+            for p in sorted(dst.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+                rel = p.relative_to(dst).as_posix()
+                if excluded(rel):
+                    continue
+                if p.is_file() and not (src / rel).exists():
+                    p.unlink()
+        for p in src.rglob("*"):
+            rel = p.relative_to(src)
+            if excluded(rel.as_posix()):
+                continue
+            target = dst / rel
+            if p.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif p.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _sh.copy2(p, target)
+
+    def run(self, cmd):
+        if cmd[0] == "rsync":
+            self.rsync_cmds.append(list(cmd))
+            self._rsync(cmd)
+            return
+        joined = " ".join(cmd)
+        if "compose up" in joined:
+            self.ups += 1
+            self.up_cmds.append(list(cmd))
+            if self.ups == 2 and self.fail_rollback_up:
+                raise RuntimeError("up de retour arrière échoué (faux Docker)")
+            version = self._tree_version()
+            self.running = {"app": version, "worker": version}
+            self.health = {s: ("unhealthy" if version in self.unhealthy_versions
+                               else "healthy") for s in self.running}
+            if "--wait" in cmd:
+                for service in ("app", "worker"):
+                    if self.health.get(service) == "unhealthy":
+                        raise RuntimeError(
+                            f"container cohors-{service}-1 is unhealthy (faux Docker)")
+            return
+        raise AssertionError(f"commande inattendue : {joined}")
+
+    def _docker_stdout(self, cmd):
+        if cmd[:4] == ["docker", "compose", "up", "--help"]:
+            return ("Usage: docker compose up [OPTIONS] [SERVICE...]\n"
+                    + ("  --wait  Wait for services to be running|healthy\n"
+                       "  --wait-timeout int  Maximum duration in seconds\n"
+                       if self.supports_wait else "  --remove-orphans  Remove containers\n"))
+        raise AssertionError(f"commande docker inattendue : {' '.join(cmd)}")
+
+
+def _fake_sources_updater(monkeypatch, tmp_path, name, *, supports_wait=True,
+                          unhealthy_versions=(), fail_rollback_up=False):
+    """apply-update.py en mode sources sur un APP_DIR tmp : archive locale construite à la
+    main et `urlretrieve` remplacé (aucun accès réseau), rsync simulé par _FakeSourcesDocker."""
+    import io as _io
+    import shutil as _sh
+    import tarfile as _tar
+
+    mod = _load_apply_update(monkeypatch, tmp_path, name)
+    app = tmp_path / f"app-{name}"
+    app.mkdir()
+    (app / "docker-compose.yml").write_text(_COMPOSE_SRC, encoding="utf-8")
+    (app / "VERSION").write_text("2099.01.001\n", encoding="utf-8")
+    (app / "app.py").write_text("ancien\n", encoding="utf-8")
+    (app / ".env").write_text("PORT=8031\n", encoding="utf-8")
+    (app / "data").mkdir()
+    (app / "data/keep.txt").write_text("données\n", encoding="utf-8")
+    mod.APP_DIR = app
+    fake = _FakeSourcesDocker(app, supports_wait=supports_wait,
+                              unhealthy_versions=unhealthy_versions,
+                              fail_rollback_up=fail_rollback_up)
+    monkeypatch.setattr(mod, "run", fake.run)
+    monkeypatch.setattr(mod, "_docker_stdout", fake._docker_stdout)
+
+    tar_path = tmp_path / f"{name}.tar.gz"
+    files = {"docker-compose.yml": _COMPOSE_SRC, "VERSION": "2099.04.005\n",
+             "app.py": "nouveau\n", ".env": "EVIL=1\n", "data/keep.txt": "écrasé\n"}
+    with _tar.open(tar_path, "w:gz") as tar:
+        for rel, content in files.items():
+            info = _tar.TarInfo(f"cohors-2099.04.005/{rel}")
+            payload = content.encode("utf-8")
+            info.size = len(payload)
+            tar.addfile(info, _io.BytesIO(payload))
+    calls = {"download": 0}
+
+    def fake_urlretrieve(url, filename):
+        calls["download"] += 1
+        assert url.endswith("/refs/tags/2099.04.005.tar.gz"), url
+        _sh.copyfile(tar_path, filename)
+        return (str(tar_path), None)
+
+    monkeypatch.setattr(mod.urllib.request, "urlretrieve", fake_urlretrieve)
+    return mod, app, fake, calls
+
+
+def test_update_sources_waits_for_health_and_fails_when_unhealthy(tmp_path, monkeypatch):
+    """Mode sources : santé OK -> statut ok, un seul `up` avec --build, --wait et
+    --wait-timeout ; un service qui reste « unhealthy » -> ÉCHEC (jamais « ok »), retour
+    arrière par rsync de l'arborescence sauvegardée puis `up --build --wait` vérifié,
+    .env et data/ intacts, demande archivée, pas de update-hold."""
+    # (1) santé OK
+    mod, app, fake, calls = _fake_sources_updater(monkeypatch, tmp_path, "src-ok")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 0
+    assert calls["download"] == 1 and fake.ups == 1
+    cmd = fake.up_cmds[0]
+    assert "--build" in cmd and "--wait" in cmd and "--wait-timeout" in cmd, cmd
+    assert (app / "VERSION").read_text(encoding="utf-8").strip() == "2099.04.005"
+    assert (app / ".env").read_text(encoding="utf-8") == "PORT=8031\n"
+    assert (app / "data/keep.txt").read_text(encoding="utf-8") == "données\n"
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"] == "ok" and st.get("applied") == "2099.04.005", st
+
+    # (2) service malade en 2099.04.005
+    mod, app, fake, calls = _fake_sources_updater(
+        monkeypatch, tmp_path, "src-sick", unhealthy_versions=("2099.04.005",))
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 1
+    assert calls["download"] == 1 and fake.ups == 2
+    for cmd in fake.up_cmds:
+        assert "--build" in cmd and "--wait" in cmd and "--wait-timeout" in cmd, cmd
+    assert len(fake.rsync_cmds) == 3, fake.rsync_cmds   # sauvegarde, synchro, restauration
+    assert "--delete" not in fake.rsync_cmds[0]
+    assert "--delete" in fake.rsync_cmds[2]
+    assert (app / "VERSION").read_text(encoding="utf-8").strip() == "2099.01.001"
+    assert (app / "app.py").read_text(encoding="utf-8") == "ancien\n"
+    assert (app / ".env").read_text(encoding="utf-8") == "PORT=8031\n"
+    assert (app / "data/keep.txt").read_text(encoding="utf-8") == "données\n"
+    assert fake.running == {"app": "2099.01.001", "worker": "2099.01.001"}
+    assert fake.health == {"app": "healthy", "worker": "healthy"}
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith("échec, retour à l'arborescence précédente réussi"), st
+    assert "santé" in st["result"], st
+    assert not mod.HOLD.exists(), "retour arrière réussi : pas de blocage"
+    assert mod.FAILED_REQ.exists() and not mod.REQ.exists()
+
+
+def test_update_sources_rollback_failure_creates_hold(tmp_path, monkeypatch):
+    """Mode sources, santé en échec PUIS retour arrière en échec : statut « ÉCHOUÉ : mode
+    sources, intervention requise », update-hold créé, demande archivée, toute nouvelle
+    demande refusée sans toucher Docker."""
+    mod, app, fake, _ = _fake_sources_updater(
+        monkeypatch, tmp_path, "src-rollback-fail", unhealthy_versions=("2099.04.005",),
+        fail_rollback_up=True)
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 1
+    assert fake.ups == 2
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith(
+        "échec, retour à l'arborescence précédente ÉCHOUÉ : mode sources, intervention requise"), st
+    assert st.get("blocked") is True and str(mod.HOLD) in st["result"], st
+    assert mod.HOLD.exists()
+    assert mod.FAILED_REQ.exists() and not mod.REQ.exists()
+
+    # nouvelle demande pendant le blocage : refusée, aucun rsync ni up supplémentaire
+    mod.REQ.write_text(json.dumps({"version": "2099.05.001", "by": "admin"}), encoding="utf-8")
+    before = (fake.ups, len(fake.rsync_cmds), dict(fake.running))
+    assert mod.main() == 1
+    assert (fake.ups, len(fake.rsync_cmds), fake.running) == before
+    assert not mod.REQ.exists()
+
+
+def test_update_sources_refuses_compose_without_wait_before_any_action(tmp_path, monkeypatch):
+    """Mode sources, Compose sans `--wait` : échec clair AVANT toute action — ni
+    téléchargement, ni rsync, ni up — fichiers intacts, message qui dit de mettre à jour."""
+    mod, app, fake, calls = _fake_sources_updater(monkeypatch, tmp_path, "src-old-compose",
+                                                  supports_wait=False)
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    before = ((app / "VERSION").read_text(encoding="utf-8"),
+              (app / "app.py").read_text(encoding="utf-8"))
+    assert mod.main() == 1
+    assert calls["download"] == 0 and fake.rsync_cmds == [] and fake.ups == 0
+    assert fake.up_cmds == []
+    assert ((app / "VERSION").read_text(encoding="utf-8"),
+            (app / "app.py").read_text(encoding="utf-8")) == before
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert "--wait" in st["result"] and "mettez à jour Docker Compose" in st["result"], st
+    assert not mod.HOLD.exists()
+
+
 def test_upd_tick_auto_apply_does_not_retry_failed_version_or_when_hold(monkeypatch):
     """L'application automatique ne redépose pas de demande pour une version dont la
     dernière tentative a échoué, ni tant que le fichier update-hold existe."""

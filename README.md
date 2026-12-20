@@ -356,9 +356,19 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   instead of a raw exit code. `<N>` defaults to 180 seconds; set `UPDATE_WAIT_TIMEOUT` in the
   updater's environment to change it. This needs Docker Compose v2.1.1 or newer (where `--wait`
   appeared); on an older Compose the updater refuses to run **before** pulling or starting
-  anything, with a message telling you to upgrade Compose. The Compose healthchecks also use
-  `start_interval: 2s` (probes close together during `start_period`) which requires Docker
-  Engine 25.0 or newer and Docker Compose v2.20 or newer. To roll back after a failure (bad
+  anything, with a message telling you to upgrade Compose. The healthchecks probe every 5 seconds
+  (`interval: 5s`, `start_period` kept) so `--wait` notices a healthy service quickly;
+  `start_interval` is deliberately **not** used: it requires Docker Engine 25.0+ and Compose v2.20+,
+  and on older engines `docker compose up` fails outright instead of ignoring it (measured:
+  `can't set healthcheck.start_interval as feature require Docker Engine v25 or later` on Engine
+  24.0.9 + Compose v2.29.1; `Additional property start_interval is not allowed` on Engine 20.10.24
+  + Compose v2.17.3). The real minimum is therefore Docker Compose v2.1.1 (for `--wait`) with
+  Docker Engine 20.10 or newer (Compose v2 supports Engine 19.03+, tested here on 20.10.24 +
+  Compose v2.17.3 and on 24.0.9 + Compose v2.29.1); with an older Compose the updater refuses
+  before doing anything, and with an older Engine the plain `docker compose up` is the one that
+  fails. The 5-second interval costs one health probe every 5 seconds per service for the whole
+  container lifetime (12 probes/minute each — local `/api/health` HTTP check and Unix socket
+  connect). To roll back after a failure (bad
   version, failed healthcheck), the updater
   explicitly asks for the previous version instead of hoping it is still around: it pins
   `COHORS_TAG=<previous version>` in `.env`, runs `docker compose up -d --remove-orphans
@@ -372,8 +382,12 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   (auto-apply also stops re-requesting a version whose last attempt failed). If the rollback
   itself fails, the updater enters a blocked state and refuses every new request until an
   administrator deletes the hold file `<DATA_DIR>/update-hold` (the exact path is shown in
-  the panel status message), then deposits a new request. Source-based ones download the
-  requested release tarball and rebuild.
+  the panel status message), then deposits a new request. Source-based deployments work the same
+  way: they download the requested release tarball, back up the current source tree (excluding
+  `.env`, `data/`, `.git`), rsync the new tree and run `docker compose up -d --remove-orphans
+  --build --wait --wait-timeout <N>`. A service that stays unhealthy fails the update; the
+  previous tree is restored, rebuilt and waited on the same way, and if that rollback fails too
+  the updater enters the blocked state (`update-hold`).
   Without the timer, the 🔎 check still works and the request simply waits (the panel says the
   updater is not installed).
 - Each Cohors release pins a dated SimulationCraft build. The worker pre-pulls it on start; set SIMC_IMAGE to override it. Maintainers update the pin with `python3 tools/bump_simc.py` (`--dry-run` to preview).
