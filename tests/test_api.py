@@ -2692,9 +2692,9 @@ def test_loot_council_export(monkeypatch):
         r = c.get("/api/loot/export")
         assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
         lines = r.text.splitlines()
-        assert lines[0] == "CohorsLC1" and lines[1].startswith("H|") and lines[1].split("|")[2] == "305"
+        assert lines[0] == "CohorsLC2" and lines[1].startswith("H|") and lines[1].split("|")[2] == "305"
         u = next(l for l in lines if l.startswith("U|") and l.endswith("|LcPrêtre")).split("|")[1]
-        assert f"P|lcprêtre|Priest|{u}|3|5|HEAD=300;FINGER_1=310|0" in lines     # 7e champ : butin en 30 j
+        assert f"P|lcprêtre|Priest|{u}|3|5|HEAD=300;FINGER_1=310|0|hyjal" in lines   # 8e champ : butin en 30 j ; 9e : royaume
         assert not any(l.startswith("P|lcreroll|") for l in lines)          # niveau 80 : ignoré
         assert f"W|4242|{u}|1|0|318" in lines and not any(l.startswith("W|77|") for l in lines)   # pas les recettes ; Mythe = 305 + 13
     finally:
@@ -2963,7 +2963,8 @@ def test_loot_history_import_counts_and_views(monkeypatch):
         r = c.post("/api/loot/history", json={"text": text}).json()          # recoller : rien de neuf
         assert (r["added"], r["known"]) == (0, 3)
         lines = c.get("/api/loot/export").text.splitlines()
-        assert any(l.startswith("P|lhélan|") and l.endswith("|2") for l in lines)
+        assert lines[0] == "CohorsLC2"
+        assert any(l.startswith("P|lhélan|") and l.endswith("|2|hyjal") for l in lines)
         h = _plain_client("lh@test.local", "10.99.60.21").get("/api/loot/history/char/LhÉlan").json()
         assert h["n30"] == 2 and [i["item_id"] for i in h["items"]] == [6102, 6101]
         assert h["items"][1]["item_name"] == "Casque du test"
@@ -2972,7 +2973,7 @@ def test_loot_history_import_counts_and_views(monkeypatch):
         assert [g["name"] for g in it["received"]] == ["LhÉlan"]
     finally:
         with M._db_lock, M._db() as conn:
-            conn.execute("DELETE FROM loot_history WHERE char='lhélan'")
+            conn.execute("DELETE FROM loot_history WHERE name='lhélan'")
             conn.execute("DELETE FROM notifs WHERE email='lh@test.local'")
             conn.execute("DELETE FROM char_snapshots WHERE name='lhélan'")
             conn.execute("DELETE FROM char_links WHERE user_email='lh@test.local'")
@@ -3433,7 +3434,116 @@ def test_loot_history_accepts_doubled_pipes():
     at = int(_t.time()) - 60
     rows, bad = loothistory.parse(f"CohorsLOOT1\nL||{at}||5001||Élanisse-Hyjal||3001||Casque\n")
     assert bad == 0 and len(rows) == 1
-    assert rows[0]["item_id"] == 5001 and rows[0]["char"] == "élanisse" and rows[0]["item_name"] == "Casque"
+    assert rows[0]["item_id"] == 5001 and rows[0]["char"] == "hyjal|élanisse" and rows[0]["name"] == "Élanisse"
+    assert rows[0]["realm"] == "hyjal" and rows[0]["item_name"] == "Casque"
+
+
+def test_identity_realm_slugs_and_loot_migration():
+    """Clé canonique « royaume|nom » : slugs identiques au site, migration unique/ambigu/idempotente."""
+    from app.core.identity import char_key, realm_slug
+    from app.core.schema import _migrate_loot_identity
+    assert realm_slug("Conseil des Ombres") == "conseil-des-ombres"
+    assert realm_slug("Kirin Tor") == "kirin-tor"
+    assert realm_slug("Chants éternels") == "chants-eternels"
+    assert realm_slug("Arak-arahm") == "arak-arahm"
+    assert realm_slug("Ner'zhul") == "nerzhul"
+    assert realm_slug("Hyjal") == "hyjal"
+    assert char_key("Hÿpérion", "Kirin Tor") == "kirin-tor|hÿpérion"
+    now = time.time()
+    mails = ("mig1@test.local", "mig2@test.local", "mig3@test.local")
+    with M._db_lock, M._db() as conn:
+        for mail, rl, nm in (("mig1@test.local", "hyjal", "arthas"),
+                             ("mig2@test.local", "archimonde", "arthas"),
+                             ("mig3@test.local", "hyjal", "bob")):
+            conn.execute("INSERT INTO char_links (user_email, realm, name, display, is_main, created)"
+                         " VALUES (?,?,?,?,0,0)", (mail, rl, nm, nm.title()))
+        conn.execute("INSERT INTO loot_history (at, item_id, char, name, item_name, encounter, added_by, added)"
+                     " VALUES (?, 6401, 'arthas', 'Arthas', 'Casque', 3001, '', 0)", (now - 100,))
+        conn.execute("INSERT INTO loot_history (at, item_id, char, name, item_name, encounter, added_by, added)"
+                     " VALUES (?, 6402, 'bob', 'Bob', 'Anneau', 3002, '', 0)", (now - 200,))
+    try:
+        with M._db_lock, M._db() as conn:
+            _migrate_loot_identity(conn)
+            rows = {r["name"]: dict(r) for r in conn.execute(
+                "SELECT char, name, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402)").fetchall()}
+            assert rows["Bob"]["char"] == "hyjal|bob" and rows["Bob"]["realm"] == "hyjal" and rows["Bob"]["ambig"] == 0
+            assert rows["Arthas"]["char"] == "arthas" and rows["Arthas"]["realm"] == ""
+            assert rows["Arthas"]["ambig"] == 1         # deux royaumes connus : ambigu, conservé, non attribué
+            snap = [dict(r) for r in conn.execute(
+                "SELECT char, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402) ORDER BY item_id").fetchall()]
+            _migrate_loot_identity(conn)                # relancée : aucun effet de plus
+            again = [dict(r) for r in conn.execute(
+                "SELECT char, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402) ORDER BY item_id").fetchall()]
+            assert again == snap and len(again) == 2
+    finally:
+        with M._db_lock, M._db() as conn:
+            conn.execute("DELETE FROM loot_history WHERE item_id IN (6401, 6402)")
+            conn.execute("DELETE FROM char_links WHERE user_email IN (?,?,?)", mails)
+
+
+def test_loot_council_export_lc2_realms():
+    """CohorsLC2 : deux homonymes sur deux royaumes = deux lignes P, chacune avec son royaume."""
+    now = time.time()
+    with M._db_lock, M._db() as conn:
+        for rl, cls in (("hyjal", "Guerrier"), ("conseil-des-ombres", "Mage")):
+            conn.execute("INSERT INTO char_snapshots (realm, name, day, ts, data)"
+                         " VALUES (?, 'sameart', '2026-12-20', ?, ?)",
+                         (rl, now, json.dumps({"class": cls, "level": 90, "ilvl": 300, "items": []})))
+        conn.execute("INSERT INTO char_links (user_email, realm, name, display, is_main, created)"
+                     " VALUES ('lc2@test.local', 'conseil-des-ombres', 'sameart', 'SameArt', 1, 0)")
+    try:
+        c = _admin_client("lc2-admin@test.local", "10.99.60.18")
+        lines = c.get("/api/loot/export").text.splitlines()
+        assert lines[0] == "CohorsLC2"
+        p = [l for l in lines if l.startswith("P|sameart|")]
+        assert len(p) == 2
+        assert any(l.endswith("|hyjal") and "|Warrior|" in l for l in p)
+        assert any(l.endswith("|conseil-des-ombres") and "|Mage|" in l for l in p)
+        assert any("|u1|" in l and l.endswith("|conseil-des-ombres") for l in p)  # lien sur le bon royaume
+    finally:
+        with M._db_lock, M._db() as conn:
+            conn.execute("DELETE FROM char_snapshots WHERE name='sameart'")
+            conn.execute("DELETE FROM char_links WHERE user_email='lc2@test.local'")
+
+
+def test_loot_history_keeps_realm_identity_separate():
+    """Historique : « Arthas-Hyjal » et « Arthas-Archimonde » restent deux personnages séparés."""
+    now = int(time.time())
+    mails = ("cr1@test.local", "cr2@test.local")
+    with M._db_lock, M._db() as conn:
+        for mail, rl in (("cr1@test.local", "hyjal"), ("cr2@test.local", "archimonde")):
+            conn.execute("INSERT INTO char_links (user_email, realm, name, display, is_main, created)"
+                         " VALUES (?,?,?,?,0,0)", (mail, rl, "arthas", "Arthas"))
+        conn.execute("INSERT INTO wishlist (user_email, item_id, name, kind, prio, added)"
+                     " VALUES ('cr1@test.local', 6501, 'Casque', 'item', 0, 0)")
+    text = "\n".join(["CohorsLOOT1",
+                      f"L|{now - 90}|6501|Arthas-Hyjal|3001|Casque",
+                      f"L|{now - 80}|6502|Arthas-Archimonde|3002|Heaume",
+                      f"L|{now - 70}|6503|Arthas|3003|Anneau"])
+    try:
+        c = _admin_client("cr-admin@test.local", "10.99.60.19")
+        r = c.post("/api/loot/history", json={"text": text}).json()
+        assert r["added"] == 3
+        with M._db_lock, M._db() as conn:
+            rows = {r["item_id"]: dict(r) for r in conn.execute(
+                "SELECT item_id, char, realm, ambig FROM loot_history WHERE item_id IN (6501, 6502, 6503)").fetchall()}
+            assert rows[6501]["char"] == "hyjal|arthas" and rows[6501]["realm"] == "hyjal"
+            assert rows[6501]["ambig"] == 0
+            assert rows[6502]["char"] == "archimonde|arthas" and rows[6502]["ambig"] == 0
+            assert rows[6503]["ambig"] == 1      # nom seul, deux royaumes connus : ambigu, jamais attribué
+        h = c.get("/api/loot/history/char/Arthas?realm=hyjal").json()
+        assert [i["item_id"] for i in h["items"]] == [6501]
+        from app.services import loothistory as LH
+        with M._db_lock, M._db() as conn:
+            got = LH.received(conn, [("hyjal", "arthas")], [6501, 6502, 6503])
+            assert [x["name"] for x in got.get(6501, [])] == ["Arthas"]
+            assert 6502 not in got and 6503 not in got
+        assert all(i["item_id"] != 6503 for i in LH.for_char("Arthas"))
+    finally:
+        with M._db_lock, M._db() as conn:
+            conn.execute("DELETE FROM loot_history WHERE item_id IN (6501, 6502, 6503)")
+            conn.execute("DELETE FROM char_links WHERE user_email IN (?,?)", mails)
+            conn.execute("DELETE FROM wishlist WHERE user_email='cr1@test.local'")
 
 
 # --- CSP : empreintes des scripts embarqués (2026.10.064, suivi de revue externe du 17/10) -------

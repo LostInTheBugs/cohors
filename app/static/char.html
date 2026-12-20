@@ -314,7 +314,7 @@ async function loadReady(realm, name) {
 async function loadLoot(realm, name) {
   $("#lootcard").classList.add("hidden");
   let r;
-  try { r = await jget(`/api/loot/history/char/${encodeURIComponent(name)}`); }
+  try { r = await jget(`/api/loot/history/char/${encodeURIComponent(name)}?realm=${encodeURIComponent(realm)}`); }
   catch (e) { return; }
   if (!r || !(r.items || []).length || REALM !== realm.toLowerCase() || NAME !== name.toLowerCase()) return;
   const dd = (t) => new Date(t * 1000).toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });

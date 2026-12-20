@@ -10,7 +10,7 @@
 -- Le moteur avance image par image (OnUpdate), jamais par minuteurs : même si
 -- une étape échoue, la collecte se termine et écrit son rapport.
 local ADDON_NAME = ...
-local ADDON_VER = "1.16.1"
+local ADDON_VER = "1.17.0"
 local WINDOW_DAYS = 21
 local MAX_EVENTS = 40
 local MONTH_WAIT = 1.0          -- attente de chargement avant lecture d'un mois
@@ -619,6 +619,7 @@ f:SetScript("OnEvent", function(_, event, arg1, ...)
             Cohors_DB.loaded_ver = ADDON_VER
             Cohors_DB.loaded_at = time()
             Cohors_DB.loaded_dossier = tostring(ADDON_NAME or "?")
+            if Cohors_LCMigrate then pcall(Cohors_LCMigrate) end   -- identité complète (v1.17.0)
             local copies = cohorsCopies()
             if #copies > 1 then
                 msg("|cffff5555ATTENTION : plusieurs dossiers Cohors détectés (" ..
@@ -1889,23 +1890,104 @@ local LC_UPPER = {                  -- minuscules des majuscules accentuées (no
 }
 local lcData = nil                  -- export décodé (cache de Cohors_DB.lc)
 
--- Nom de personnage comparable : sans royaume, en minuscules (accents conservés : « Hÿpérion »
--- et « Hypérïon » sont deux personnages différents).
+-- Identité canonique d'un personnage : « royaume-slug|nom », la MÊME clé que le site
+-- (app/core/identity.py). Le royaume suit le slug Battle.net : minuscules, accents ramenés à
+-- l'ASCII, apostrophes retirées, espaces → « - » (« Conseil des Ombres » → « conseil-des-ombres »,
+-- « Kirin Tor » → « kirin-tor », « Chants éternels » → « chants-eternels »). Le nom garde ses
+-- accents en minuscules (« Hÿpérion » et « Hypérïon » restent deux personnages différents).
 local function lcName(s)
-    s = tostring(s or ""):match("^([^%-]+)") or ""
+    s = tostring(s or "")
     s = s:gsub("[%z\1-\127\194-\244][\128-\191]*", function(ch) return LC_UPPER[ch] or ch:lower() end)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function lcFold(s)
+    s = tostring(s or "")
+    local ok, low = pcall(strlower, s)
+    if not ok or type(low) ~= "string" then low = s:lower() end
+    return (low:gsub("[%z\1-\127\194-\244][\128-\191]*", function(ch) return WL_ACCENTS[ch] or ch end))
+end
+
+local function lcRealmSlug(s)
+    s = lcFold(s)
+    s = s:gsub("['\226\128\153`]", "")
+    s = s:gsub("%s+", "-")
+    s = s:gsub("[^a-z0-9%-]", "")
+    s = s:gsub("%-+", "-"):gsub("^%-", ""):gsub("%-$", "")
     return s
 end
 
+local function lcRealmToken(slug)
+    return (tostring(slug or ""):gsub("%-", ""))
+end
+
+-- « Nom-Royaume » (jamais de tiret dans un nom de perso WoW) → nom, royaume
+local function lcSplit(who)
+    local s = tostring(who or "")
+    local nm, rlm = s:match("^([^%-]+)%-(.+)$")
+    if nm then return nm, rlm end
+    return s, ""
+end
+
+local function lcOwnRealm()
+    local r = ""
+    if GetNormalizedRealmName then
+        local ok, v = pcall(GetNormalizedRealmName)
+        if ok and type(v) == "string" and v ~= "" then r = v end
+    end
+    if r == "" and GetRealmName then
+        local ok, v = pcall(GetRealmName)
+        if ok and type(v) == "string" then r = v end
+    end
+    return r
+end
+
+local function lcRealmResolve(raw, d)
+    local slug = lcRealmSlug(raw)
+    if slug == "" then return "" end
+    local tok = lcRealmToken(slug)
+    if d and d.realms and d.realms[tok] then return d.realms[tok] end
+    if Cohors_DB.realms and Cohors_DB.realms[tok] then return Cohors_DB.realms[tok] end
+    return slug
+end
+
+local function lcKey(realm, name)
+    local slug = lcRealmSlug(realm)
+    return (slug ~= "" and slug or "?") .. "|" .. lcName(name)
+end
+
+-- Registre des personnages connus (SavedVariables) : [nom] = { [royaume]=true }, alimenté par
+-- les exports CohorsLC2 et les butins notés. Sert à résoudre un ancien nom SANS royaume.
+local function lcRemember(realm, name)
+    local slug = lcRealmSlug(realm)
+    local nm = lcName(name)
+    if slug == "" or nm == "" then return end
+    Cohors_DB.chars = Cohors_DB.chars or {}
+    local t = Cohors_DB.chars[nm] or {}
+    t[slug] = true
+    Cohors_DB.chars[nm] = t
+    Cohors_DB.realms = Cohors_DB.realms or {}
+    Cohors_DB.realms[lcRealmToken(slug)] = slug
+end
+
+local function lcKnownRealms(name)
+    local t = (Cohors_DB.chars or {})[lcName(name)] or {}
+    local out = {}
+    for slug in pairs(t) do out[#out + 1] = slug end
+    table.sort(out)
+    return out
+end
+
 local function lcParse(txt)
-    local d = { users = {}, players = {}, wants = {}, track = 0, at = 0 }
+    local d = { users = {}, players = {}, wants = {}, track = 0, at = 0, fmt = "", realms = {}, nambig = 0 }
     local n, bad = 0, 0
     for line in unpipe(txt):gmatch("[^\r\n]+") do
         local t = line:match("^%s*(.-)%s*$")
         if n == 0 then
-            if t ~= "CohorsLC1" then
-                return nil, "en-tête « CohorsLC1 » introuvable — copie bien tout l'export loot du site."
+            if t ~= "CohorsLC2" and t ~= "CohorsLC1" then
+                return nil, "en-tête « CohorsLC2 » (ou « CohorsLC1 ») introuvable — copie bien tout l'export loot du site."
             end
+            d.fmt = t
         elseif t ~= "" then
             local kind = t:sub(1, 2)
             if kind == "H|" then
@@ -1915,13 +1997,39 @@ local function lcParse(txt)
                 local k, disp = t:match("^U|(u%d+)|(.*)$")
                 if k then d.users[k] = disp else bad = bad + 1 end
             elseif kind == "P|" then
-                -- 7e champ (v1.15.0) : objets reçus en raid ces 30 jours (historique importé sur le site)
-                local nm, cls, u, tn, to, sl, got = t:match("^P|([^|]+)|([^|]*)|([^|]*)|(%d+)|(%d+)|([^|]*)|?(%d*)$")
+                -- 7e champ (v1.15.0) : objets reçus en 30 j ; 9e champ (CohorsLC2, v1.17.0) : royaume
+                local nm, cls, u, tn, to, sl, got, rlm
+                if d.fmt == "CohorsLC2" then
+                    nm, cls, u, tn, to, sl, got, rlm = t:match("^P|([^|]+)|([^|]*)|([^|]*)|(%d+)|(%d+)|([^|]*)|?(%d*)|([^|]*)$")
+                end
+                if not nm then
+                    nm, cls, u, tn, to, sl, got = t:match("^P|([^|]+)|([^|]*)|([^|]*)|(%d+)|(%d+)|([^|]*)|?(%d*)$")
+                    rlm = ""
+                end
                 if nm then
                     local slots = {}
                     for st, il in sl:gmatch("([%u_%d]+)=(%d+)") do slots[st] = tonumber(il) end
-                    d.players[lcName(nm)] = { n = nm, c = cls, u = (u ~= "" and u or nil),
-                        tn = tonumber(tn) or 0, to = tonumber(to) or 0, s = slots, g = tonumber(got) or 0 }
+                    local slug = lcRealmSlug(rlm or "")
+                    local ambig = false
+                    if slug ~= "" then
+                        lcRemember(slug, nm)
+                        d.realms[lcRealmToken(slug)] = slug
+                    else
+                        -- ancien export sans royaume : associé SEULEMENT si un seul perso connu
+                        local known = lcKnownRealms(nm)
+                        if #known == 1 then slug = known[1]
+                        elseif #known > 1 then ambig = true end
+                    end
+                    local key
+                    if ambig then
+                        d.nambig = d.nambig + 1
+                        key = "?|" .. lcName(nm) .. "#" .. d.nambig     -- jamais confondu avec un vrai perso
+                    else
+                        key = (slug ~= "" and slug or "?") .. "|" .. lcName(nm)
+                    end
+                    d.players[key] = { n = nm, c = cls, u = (u ~= "" and u or nil),
+                        tn = tonumber(tn) or 0, to = tonumber(to) or 0, s = slots, g = tonumber(got) or 0,
+                        r = slug, ambig = ambig }
                 else
                     bad = bad + 1
                 end
@@ -1965,34 +2073,71 @@ local function lcGet()
     return lcData
 end
 
--- Membres du groupe : {nom comparable = nom affiché (sans royaume)} ; nil hors groupe (on montre
--- alors tout le monde, sous le nom de l'export).
-local function lcGroup()
+-- Membres du groupe : {clé canonique « royaume|nom » = nom affiché} ; nil hors groupe (on montre
+-- alors tout le monde, sous le nom de l'export). Le royaume vient de UnitFullName / du nom
+-- « Nom-Royaume », sinon GetNormalizedRealmName() pour son propre royaume.
+local function lcUnitParts(unit, fallback)
+    local nm, rlm
+    if UnitFullName then
+        local ok, a, b = pcall(UnitFullName, unit)
+        if ok and type(a) == "string" and a ~= "" then nm, rlm = a, b end
+    end
+    if not nm then nm = fallback end
+    return nm, (type(rlm) == "string" and rlm or "")
+end
+
+local function lcGroup(d)
     local okN, n = pcall(GetNumGroupMembers)
     if not okN or type(n) ~= "number" or n == 0 then return nil end
-    local g = {}
+    local g, slugs, names, dup = {}, {}, {}, {}
+    local function add(nm, rlm)
+        if type(nm) ~= "string" or nm == "" then return end
+        local snm, srlm = lcSplit(nm)
+        if srlm == "" then srlm = rlm or "" end
+        if srlm == "" then srlm = lcOwnRealm() end
+        local slug = lcRealmResolve(srlm, d)
+        local key = (slug ~= "" and slug or "?") .. "|" .. lcName(snm)
+        g[key] = snm
+        slugs[key] = slug
+        local kn = lcName(snm)
+        names[kn] = (names[kn] or 0) + 1
+        if names[kn] > 1 then dup[kn] = true end
+    end
     local okR, raid = pcall(IsInRaid)
     if okR and raid then
         for i = 1, n do
             local ok, nm = pcall(GetRaidRosterInfo, i)
-            if ok and nm then g[lcName(nm)] = nm:match("^([^%-]+)") or nm end
+            local un, ur = lcUnitParts("raid" .. i, ok and nm or nil)
+            add(un or nm, ur)
         end
     else
-        local okP, me = pcall(UnitName, "player")
-        if okP and me then g[lcName(me)] = me end
+        local un, ur = lcUnitParts("player", nil)
+        if not un then local okP, me = pcall(UnitName, "player"); if okP then un = me end end
+        add(un, ur)
         for i = 1, n - 1 do
             local ok, nm = pcall(UnitName, "party" .. i)
-            if ok and nm then g[lcName(nm)] = nm:match("^([^%-]+)") or nm end
+            local pn, pr = lcUnitParts("party" .. i, ok and nm or nil)
+            add(pn or nm, pr)
         end
+    end
+    -- deux membres homonymes (royaumes différents) : afficher le royaume pour les distinguer
+    for k, nm in pairs(g) do
+        if dup[lcName(nm)] then g[k] = nm .. " (" .. tostring(slugs[k] or "") .. ")" end
     end
     return g
 end
 
-local function lcTonight()
+local function lcTonight(d)
     local cnt, now = {}, time()
     for _, e in ipairs(Cohors_DB.lc_log or {}) do
-        if (e.t or 0) >= now - LC_TONIGHT then
-            local k = lcName(e.w)
+        if type(e) == "table" and (e.t or 0) >= now - LC_TONIGHT and not e.ambig then
+            local k = e.k
+            if not k or k == "" then
+                local nm, rlm = lcSplit(e.w)
+                if rlm == "" then rlm = e.r or "" end
+                local slug = lcRealmResolve(rlm, d)
+                k = (slug ~= "" and slug or "?") .. "|" .. lcName(nm)
+            end
             cnt[k] = (cnt[k] or 0) + 1
         end
     end
@@ -2013,13 +2158,54 @@ local function lcItemFacts(iid, link)
 end
 
 -- Repères après un nom : déjà reçu ce soir (noté par l'addon), reçu ces 30 jours (site)
-local function lcTag(d, k, tonight)
+local function lcTag(p, k, tonight)
+    if not p or p.ambig then return "" end
     local t = {}
     if tonight[k] and tonight[k] > 0 then t[#t + 1] = tonight[k] .. " ce soir" end
-    local p = d.players[k]
-    if p and (p.m or 0) > 0 then t[#t + 1] = p.m .. " en 30 j" end
+    if (p.m or 0) > 0 then t[#t + 1] = p.m .. " en 30 j" end
     if #t == 0 then return "" end
     return " |cff999999[" .. table.concat(t, " · ") .. "]|r"
+end
+
+-- Vue des joueurs de l'export pour un groupe donné : associe un ancien nom SANS royaume à un
+-- membre du groupe seulement s'il est le seul homonyme ; sinon le marque AMBIGU (affiché comme
+-- tel, jamais attribué). Renvoie la liste des lignes et l'index par compte.
+local function lcWho(d, group)
+    local list, byU = {}, {}
+    for k, p in pairs(d.players) do
+        local key, present, inGroup = k, true, true
+        if p.ambig then
+            present, inGroup = true, false
+        elseif p.r == "" then
+            local hits = {}
+            if group then
+                for gk in pairs(group) do
+                    local gn = gk:match("^[^|]*|(.+)$") or gk
+                    if gn == lcName(p.n) then hits[#hits + 1] = gk end
+                end
+            end
+            if #hits == 1 then
+                key, present, inGroup = hits[1], true, true
+            elseif #hits > 1 then
+                p.ambig, present, inGroup = true, true, false
+            else
+                present, inGroup = (group == nil), false
+            end
+        else
+            present = (group == nil or group[k] ~= nil)
+            inGroup = present
+        end
+        local label = p.n
+        if p.ambig then
+            label = (tostring(p.n or ""):gsub("^(%a)", string.upper)) .. " (ambigu)"
+        elseif group and group[key] then
+            label = group[key]
+        end
+        local row = { k = key, p = p, label = label, present = present, inGroup = inGroup }
+        list[#list + 1] = row
+        if p.u then byU[p.u] = row end
+    end
+    return list, byU
 end
 
 -- Piste visée d'un souhait d'après son iLvl minimal (H = seuil Héros ; Mythe = +13, Champion = -13)
@@ -2036,16 +2222,13 @@ end
 -- main), ⭐ prio puis gain BIS d'abord. Un objet tombé SOUS la piste visée (ex. Champion pour un
 -- souhait Mythe) ne compte pas. withTrack : ajoute la piste quand elle n'est pas Mythe.
 local function lcWantList(d, iid, ilvl, group, tonight, withTrack)
-    local present = function(k) return group == nil or group[k] ~= nil end
+    local rows, byU = lcWho(d, group)
     local wl = {}
     for _, w in ipairs(d.wants[iid] or {}) do
-        local who
-        for k, p in pairs(d.players) do
-            if p.u == w.u and present(k) then who = k; break end
-        end
+        local row = byU[w.u]
         local below = ilvl and (w.m or 0) > 0 and ilvl < w.m
-        if (who or group == nil) and not below then
-            local nm = who and ((group and group[who]) or d.players[who].n) or d.users[w.u] or w.u
+        if not below and (row or group == nil) and (row == nil or row.present) then
+            local nm = row and row.label or (d.users[w.u] or w.u)
             -- notes entre parenthèses, sans symbole : les polices du jeu n'affichent ni ⭐ ni →
             local notes = {}
             if w.p then notes[#notes + 1] = "|cffffd100prio|r" end
@@ -2055,7 +2238,7 @@ local function lcWantList(d, iid, ilvl, group, tonight, withTrack)
                 if tl ~= "" and tl ~= "Mythe" then notes[#notes + 1] = "visé " .. tl end
             end
             local s = nm .. (#notes > 0 and (" (" .. table.concat(notes, ", ") .. ")") or "")
-            if who then s = s .. lcTag(d, who, tonight) end
+            if row and row.inGroup then s = s .. lcTag(row.p, row.k, tonight) end
             wl[#wl + 1] = { s = s, p = w.p, b = w.b or 0 }
         end
     end
@@ -2071,11 +2254,9 @@ local function lcSummary(iid, link)
     local d = lcGet()
     iid = tonumber(iid)
     if not d or not iid then return nil end
-    local group = lcGroup()
-    local tonight = lcTonight()
-    local present = function(k) return group == nil or group[k] ~= nil end
-    local disp = function(k) return (group and group[k]) or d.players[k].n end
-    local tag = function(k) return lcTag(d, k, tonight) end
+    local group = lcGroup(d)
+    local tonight = lcTonight(d)
+    local rows = lcWho(d, group)
     local lines = {}
     local equip, classID, subID, setID, ilvl = lcItemFacts(iid, link)
     -- 1. wishlist
@@ -2089,8 +2270,9 @@ local function lcSummary(iid, link)
     local slots = LC_SLOTS[equip]
     if slots and ilvl then
         local gains = {}
-        for k, p in pairs(d.players) do
-            if present(k) then
+        for _, row in ipairs(rows) do
+            local p = row.p
+            if row.inGroup then
                 local okArmor = true
                 if classID == 4 and subID and subID >= 1 and subID <= 4 and LC_ARMOR_SLOTS[slots[1]] then
                     okArmor = (LC_ARMOR[p.c] == nil) or (LC_ARMOR[p.c] == subID)
@@ -2101,23 +2283,26 @@ local function lcSummary(iid, link)
                     if v and (worn == nil or v < worn) then worn = v end
                 end
                 if okArmor and worn and ilvl > worn then
-                    gains[#gains + 1] = { k = k, n = disp(k), g = ilvl - worn }
+                    gains[#gains + 1] = { row = row, n = row.label, g = ilvl - worn }
                 end
             end
         end
         table.sort(gains, function(a, b) return a.g > b.g end)
         if #gains > 0 then
             local t = {}
-            for i = 1, math.min(#gains, 5) do t[#t + 1] = gains[i].n .. " +" .. gains[i].g .. tag(gains[i].k) end
+            for i = 1, math.min(#gains, 5) do
+                t[#t + 1] = gains[i].n .. " +" .. gains[i].g .. lcTag(gains[i].row.p, gains[i].row.k, tonight)
+            end
             lines[#lines + 1] = "|cffdfa55aGain d'iLvl :|r " .. table.concat(t, ", ")
         end
     end
     -- 3. set de tier : pièce de set (ou jeton sans emplacement) → qui est à une pièce d'un bonus
     if setID or (equip == "" and classID == 15) then
         local near = {}
-        for k, p in pairs(d.players) do
-            if present(k) and p.to == 5 and (p.tn == 1 or p.tn == 3) then
-                near[#near + 1] = disp(k) .. " " .. p.tn .. "/5" .. tag(k)
+        for _, row in ipairs(rows) do
+            local p = row.p
+            if row.inGroup and p.to == 5 and (p.tn == 1 or p.tn == 3) then
+                near[#near + 1] = row.label .. " " .. p.tn .. "/5" .. lcTag(p, row.k, tonight)
             end
         end
         table.sort(near)
@@ -2158,10 +2343,11 @@ end
 local function lcStatusText()
     local d = lcGet()
     if not d then return "Aucun export loot — colle l'export du site (Calendrier > « Export loot ») puis « Importer l'export »." end
-    local np, nw = 0, 0
-    for _ in pairs(d.players) do np = np + 1 end
+    local np, nw, na = 0, 0, 0
+    for _, p in pairs(d.players) do np = np + 1; if p.ambig then na = na + 1 end end
     for _ in pairs(d.wants) do nw = nw + 1 end
-    return ("%d joueur(s) · %d objet(s) en wishlist — export du %s"):format(np, nw, d.at > 0 and dateStr(d.at) or "?")
+    return ("%d joueur(s) · %d objet(s) en wishlist%s — export du %s"):format(np, nw,
+        na > 0 and (" · " .. na .. " ambigu(s)") or "", d.at > 0 and dateStr(d.at) or "?")
 end
 
 local function lcImport()
@@ -2181,8 +2367,9 @@ local function lcImport()
             :format(np, nw))
     end
     if panelRefreshStatus then panelRefreshStatus() end
-    msg(("export loot importé : %d joueur(s), %d objet(s) en wishlist%s.")
-        :format(np, nw, (bad or 0) > 0 and (", " .. bad .. " ligne(s) ignorée(s)") or ""))
+    msg(("export loot importé : %d joueur(s), %d objet(s) en wishlist%s%s.")
+        :format(np, nw, (bad or 0) > 0 and (", " .. bad .. " ligne(s) ignorée(s)") or "",
+            (d.nambig or 0) > 0 and (", " .. d.nambig .. " ambigu(s) signalé(s)") or ""))
 end
 
 local function lcClear()
@@ -2200,8 +2387,10 @@ local function lcHistoryText()
     for _, e in ipairs(Cohors_DB.lc_log or {}) do
         local nm = type(e.l) == "string" and e.l:match("|h%[(.-)%]|h") or ""
         nm = nm:gsub("|", " ")
+        local who = tostring(e.w or "?")
+        if e.r and e.r ~= "" and not e.ambig then who = who .. "-" .. e.r end
         out[#out + 1] = ("L|%d|%d|%s|%d|%s"):format(tonumber(e.t) or 0, tonumber(e.id) or 0,
-            tostring(e.w or "?"):gsub("|", " "), tonumber(e.e) or 0, nm)
+            who:gsub("|", " "), tonumber(e.e) or 0, nm)
     end
     return table.concat(out, "\n"), #out - 1
 end
@@ -2246,11 +2435,54 @@ end
 
 local function lcOnLoot(encounterID, iid, link, _qty, player)
     if not player or not iid then return end
+    local nm, rlm = lcSplit(player)
+    if rlm == "" then rlm = lcOwnRealm() end
+    local slug = lcRealmResolve(rlm, lcGet())
+    local key = (slug ~= "" and slug or "?") .. "|" .. lcName(nm)
+    if slug ~= "" then lcRemember(slug, nm) end
     Cohors_DB.lc_log = Cohors_DB.lc_log or {}
     local log = Cohors_DB.lc_log
-    log[#log + 1] = { t = time(), id = tonumber(iid), l = link, w = player, e = tonumber(encounterID) or 0 }
+    log[#log + 1] = { t = time(), id = tonumber(iid), l = link, w = nm, r = slug, k = key,
+        e = tonumber(encounterID) or 0 }
     while #log > 300 do table.remove(log, 1) end
 end
+
+-- Migration des SavedVariables (v1.17.0) : anciennes entrées de butin SANS royaume. Même règle
+-- que le site : un seul perso connu de ce nom → associé ; plusieurs → marqué ambigu, conservé,
+-- jamais attribué ; aucune entrée perdue. Idempotente (drapeau lc_mig).
+local function lcMigrateDB()
+    if (tonumber(Cohors_DB.lc_mig) or 0) >= 2 then return 0, 0 end
+    if Cohors_DB.lc_txt then pcall(lcParse, Cohors_DB.lc_txt) end   -- registre des persos (LC2)
+    local fixed, ambig = 0, 0
+    for _, e in ipairs(Cohors_DB.lc_log or {}) do
+        if type(e) == "table" and (not e.k or e.k == "") then
+            local nm, rlm = lcSplit(e.w)
+            if rlm ~= "" then
+                local slug = lcRealmResolve(rlm, nil)
+                e.w = nm
+                e.r = slug
+                e.k = lcKey(slug, nm)
+                fixed = fixed + 1
+            else
+                local known = lcKnownRealms(nm)
+                if #known == 1 then
+                    e.r = known[1]
+                    e.k = lcKey(known[1], nm)
+                    fixed = fixed + 1
+                elseif #known > 1 then
+                    e.ambig = true
+                    e.k = "?|" .. lcName(nm)
+                    ambig = ambig + 1
+                else
+                    e.k = "?|" .. lcName(nm)
+                end
+            end
+        end
+    end
+    Cohors_DB.lc_mig = 2
+    return fixed, ambig
+end
+Cohors_LCMigrate = function() return lcMigrateDB() end
 
 -- ------------------------------------------------------------- loot par boss (v1.14.0)
 -- Pour le boss choisi (automatiquement au début du combat, ou « Boss ▶ »), chaque objet de son
@@ -2295,7 +2527,7 @@ end
 
 local function lcBossLines(d, list, idx)
     local boss = list[idx]
-    local group, tonight = lcGroup(), lcTonight()
+    local group, tonight = lcGroup(d), lcTonight(d)
     local lines = { ("%s — boss %d/%d"):format(boss.name, idx, #list) }
     local n = 0
     for _, it in ipairs(boss.items) do

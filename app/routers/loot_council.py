@@ -21,7 +21,7 @@ router = APIRouter()
 
 @router.get("/api/loot/export")
 def api_loot_export(request: Request):
-    """Officiers : texte « CohorsLC1 » à coller dans l'add-on avant le raid (onglet Loot)."""
+    """Officiers : texte « CohorsLC2 » à coller dans l'add-on avant le raid (onglet Loot)."""
     _require_officer(request)
     body = council_export(_brand_identity()["guild_name"])
     return Response(body, media_type="text/plain; charset=utf-8",
@@ -63,9 +63,9 @@ def api_loot_history_import(payload: LootHistoryImport, request: Request):
 
 
 @router.get("/api/loot/history/char/{name}")
-def api_loot_history_char(name: str, request: Request):
+def api_loot_history_char(name: str, request: Request, realm: str = ""):
     """Butin de raid reçu par un personnage (90 derniers jours) — fiche personnage."""
     _require_user(request)
-    rows = loothistory.for_char(name)
+    rows = loothistory.for_char(name, realm=realm)
     since = time.time() - loothistory.LH_DAYS * 86400
     return {"items": rows, "n30": sum(1 for r in rows if r["at"] >= since), "days": loothistory.LH_DAYS}

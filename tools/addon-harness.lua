@@ -125,11 +125,29 @@ date = real_date
 GetTime = function() return M.t end
 GetBuildInfo = function() return "12.1.0", "69814", "Sep 1 2026", 120100, "12.1.0" end
 GetRealmName = function() return "Hyjal" end
+GetNormalizedRealmName = function() return "Hyjal" end
 -- Groupe simulé (loot council) : GROUP = liste de noms ; vide = hors groupe
 local GROUP = {}
 UnitName = function(unit)
     if unit and unit:match("^party(%d+)$") then return GROUP[tonumber(unit:match("%d+")) + 1] end
     return "Chamoisdort"
+end
+-- UnitFullName : nom, royaume (sans espaces, comme le client) ; nil si l'unité n'existe pas
+UnitFullName = function(unit)
+    local function split(v)
+        if not v then return nil, nil end
+        local n, r = v:match("^([^%-]+)%-(.+)$")
+        if n then return n, r end
+        return v, "Hyjal"
+    end
+    if unit == "player" then return "Chamoisdort", "Hyjal" end
+    local i = unit and (unit:match("^party(%d+)$") or unit:match("^raid(%d+)$"))
+    if i then
+        i = tonumber(i)
+        local v = unit:match("^party") and GROUP[i + 1] or GROUP[i]
+        return split(v)
+    end
+    return nil, nil
 end
 GetNumGroupMembers = function() return #GROUP end
 IsInRaid = function() return #GROUP > 5 end
@@ -374,6 +392,23 @@ C_TradeSkillUI = {
 }
 
 -- ------------------------------------------------------- chargement de l'addon
+-- « migration » : SavedVariables de l'ancienne version (butin sans royaume, export LC2 déjà collé)
+if scenario == "migration" then
+    Cohors_DB = {
+        lc_txt = table.concat({
+            "CohorsLC2", "H|1790000000|305|Ma Guilde", "U|u1|Arthas", "U|u2|Bob",
+            "P|arthas|Warrior|u1|0|5|HEAD=300|0|hyjal",
+            "P|arthas|Mage|u1|0|5|HEAD=250|0|archimonde",
+            "P|bob|Mage|u2|0|5|HEAD=280|0|hyjal",
+        }, "\n"),
+        lc_log = {
+            { t = real_time() - 3600, id = 7001, l = "|Hitem:7001|h[Heaume]|h", w = "Arthas", e = 3001 },
+            { t = real_time() - 1800, id = 7002, l = "|Hitem:7002|h[Anneau]|h", w = "Bob", e = 3002 },
+            { t = real_time() - 900, id = 7003, l = "|Hitem:7003|h[Bottes]|h", w = "Arthas-Hyjal", e = 3003 },
+        },
+        loaded_ver = "1.16.1",
+    }
+end
 os = nil
 io = nil
 
@@ -674,7 +709,7 @@ elseif scenario == "loot" then
     check(chat_has("butin de la soirée : 1 objet(s)"), "« Soirée » liste le butin de la soirée")
     -- v1.15.0 : « Soirée » met aussi dans le champ le texte à coller sur le site (historique)
     local ht = ebL._text or ""
-    check(ht:find("^CohorsLOOT1\n") ~= nil and ht:find("|5001|Élanisse|3001|Casque", 1, true) ~= nil,
+    check(ht:find("^CohorsLOOT1\n") ~= nil and ht:find("|5001|Élanisse-hyjal|3001|Casque", 1, true) ~= nil,
         "« Soirée » : texte CohorsLOOT1 pour le site (%s)", ht)
     check(chat_has("historique : 1 objet(s) dans le champ"), "« Soirée » : consigne de copie dans le chat")
     -- v1.14.0 : butin par boss — hors instance et sans instance mémorisée : message clair
@@ -722,6 +757,115 @@ elseif scenario == "loot" then
     Cohors_LCClear()
     check(Cohors_DB.lc_txt == nil and Cohors_LCSummary(5001) == nil, "« Vider » efface l'export")
     check(not chat_has("chargement INCOMPLET"), "aucune alerte de chargement partiel")
+elseif scenario == "crossrealm" then
+    -- v1.17.0 : deux homonymes sur deux royaumes — clé canonique « royaume|nom »
+    SlashCmdList["Cohors"]("loot")
+    local ebC
+    for i = #frames, 1, -1 do
+        if frames[i]._type == "EditBox" then ebC = frames[i]; break end
+    end
+    paste(ebC, table.concat({
+        "CohorsLC2",
+        "H|1790000000|305|Ma Guilde",
+        "U|u1|Arthas", "U|u2|Arthas",
+        "P|arthas|Warrior|u1|0|5|HEAD=300|0|hyjal",
+        "P|arthas|Mage|u2|0|5|HEAD=250|0|archimonde",
+        "W|6001|u1|1|0|0",
+        "W|6002|u2|0|0|0",
+    }, "\n"))
+    Cohors_LCImport()
+    check(chat_has("export loot importé : 2 joueur(s), 2 objet(s) en wishlist"),
+        "crossrealm : les deux Arthas sont conservés (aucun n'écrase l'autre)")
+    GROUP = { "Quidam", "Arthas-Hyjal", "Arthas-Archimonde" }
+    C_ITEM_FACTS[6001] = { equip = "INVTYPE_HEAD", class = 4, sub = 4, ilvl = 315 }
+    C_ITEM_FACTS[6002] = { equip = "INVTYPE_HEAD", class = 4, sub = 1, ilvl = 315 }
+    local L1 = table.concat(Cohors_LCSummary(6001, "|Hitem:6001|h[Casque]|h") or {}, "\n")
+    local L2 = table.concat(Cohors_LCSummary(6002, "|Hitem:6002|h[Heaume]|h") or {}, "\n")
+    check(L1:find("Arthas (hyjal)", 1, true) ~= nil and L1:find("archimonde", 1, true) == nil,
+        "crossrealm : l'objet 6001 est attribué au seul Arthas d'Hyjal (%s)", L1)
+    check(L2:find("Arthas (archimonde)", 1, true) ~= nil and L2:find("hyjal", 1, true) == nil,
+        "crossrealm : l'objet 6002 est attribué au seul Arthas d'Archimonde (%s)", L2)
+    check(L1:find("Arthas (hyjal) +15", 1, true) ~= nil and L1:find("+65", 1, true) == nil,
+        "crossrealm : gain d'iLvl du bon royaume (+15, pas +65) (%s)", L1)
+    check(L2:find("Arthas (archimonde) +65", 1, true) ~= nil,
+        "crossrealm : gain du mage d'Archimonde (+65) (%s)", L2)
+    pcall(driver._scripts["OnEvent"], driver, "ENCOUNTER_LOOT_RECEIVED", 3001, 6001,
+        "|Hitem:6001|h[Casque]|h", 1, "Arthas-Hyjal", "WARRIOR")
+    local L1b = table.concat(Cohors_LCSummary(6001, "|Hitem:6001|h[Casque]|h") or {}, "\n")
+    local L2b = table.concat(Cohors_LCSummary(6002, "|Hitem:6002|h[Heaume]|h") or {}, "\n")
+    check(L1b:find("1 ce soir", 1, true) ~= nil, "crossrealm : butin noté pour Arthas-Hyjal (%s)", L1b)
+    check(L2b:find("1 ce soir", 1, true) == nil,
+        "crossrealm : rien de « ce soir » pour Arthas-Archimonde (%s)", L2b)
+    Cohors_LCEvening()
+    local htC = ebC._text or ""
+    check(htC:find("|6001|Arthas-hyjal|3001|", 1, true) ~= nil and htC:find("archimonde", 1, true) == nil,
+        "crossrealm : historique pour le site avec le royaume (%s)", htC)
+    check(Cohors_LCStatus():find("2 joueur(s)", 1, true) ~= nil, "crossrealm : état = 2 joueurs (%s)", Cohors_LCStatus())
+elseif scenario == "lc1compat" then
+    -- v1.17.0 : ancien export CohorsLC1 — nom unique associé, nom ambigu signalé, jamais deviné
+    SlashCmdList["Cohors"]("loot")
+    local eb1
+    for i = #frames, 1, -1 do
+        if frames[i]._type == "EditBox" then eb1 = frames[i]; break end
+    end
+    paste(eb1, table.concat({
+        "CohorsLC2", "H|1790000000|305|Ma Guilde", "U|u1|Arthas", "U|u2|Bob", "U|u3|Carl",
+        "P|arthas|Warrior|u1|0|5|HEAD=300|0|hyjal",
+        "P|arthas|Mage|u1|0|5|HEAD=250|0|archimonde",
+        "P|bob|Priest|u2|0|5|HEAD=280|0|hyjal",
+        "W|6101|u1|0|0|0",
+    }, "\n"))
+    Cohors_LCImport()
+    paste(eb1, table.concat({
+        "CohorsLC1", "H|1790000100|305|Ma Guilde", "U|u1|Arthas", "U|u2|Bob", "U|u4|Carl",
+        "P|arthas|Warrior|u1|0|5|HEAD=300",
+        "P|bob|Priest|u2|0|5|HEAD=280",
+        "P|carl|Mage|u4|0|5|HEAD=260",
+        "W|6201|u1|1|0",
+        "W|6202|u2|0|0",
+        "W|6203|u4|0|0",
+    }, "\n"))
+    Cohors_LCImport()
+    check(chat_has("export loot importé : 3 joueur(s), 3 objet(s) en wishlist, 1 ambigu(s) signalé(s)"),
+        "lc1compat : ancien export lu, nom ambigu signalé à l'import")
+    GROUP = { "Quidam", "Arthas-Hyjal", "Bob-Hyjal", "Carl-Hyjal" }
+    C_ITEM_FACTS[6201] = { equip = "INVTYPE_HEAD", class = 4, sub = 4, ilvl = 315 }
+    C_ITEM_FACTS[6202] = { equip = "INVTYPE_HEAD", class = 4, sub = 1, ilvl = 315 }
+    C_ITEM_FACTS[6203] = { equip = "INVTYPE_HEAD", class = 4, sub = 1, ilvl = 315 }
+    local LA = table.concat(Cohors_LCSummary(6201, "|Hitem:6201|h[Casque]|h") or {}, "\n")
+    check(LA:find("Arthas (ambigu)", 1, true) ~= nil,
+        "lc1compat : Arthas ambigu affiché comme tel (%s)", LA)
+    check(LA:find("Arthas (hyjal)", 1, true) == nil and LA:find("Arthas +", 1, true) == nil,
+        "lc1compat : Arthas ambigu n'est jamais attribué à un membre du groupe (%s)", LA)
+    local LB = table.concat(Cohors_LCSummary(6202, "|Hitem:6202|h[Heaume]|h") or {}, "\n")
+    check(LB:find("Bob +35", 1, true) ~= nil, "lc1compat : Bob (unique) associé à hyjal (%s)", LB)
+    local LC = table.concat(Cohors_LCSummary(6203, "|Hitem:6203|h[Casque]|h") or {}, "\n")
+    check(LC:find("Carl +55", 1, true) ~= nil,
+        "lc1compat : Carl (inconnu du registre, seul du nom dans le groupe) associé (%s)", LC)
+elseif scenario == "migration" then
+    -- v1.17.0 : anciennes SavedVariables — unique → associé, plusieurs → ambigu, idempotente
+    local log = Cohors_DB.lc_log or {}
+    check(#log == 3, "migration : aucune ligne perdue (%d)", #log)
+    check(log[1] and log[1].ambig == true and log[1].k == "?|arthas",
+        "migration : Arthas (deux royaumes) marqué ambigu (%s)", tostring(log[1] and log[1].k))
+    check(log[2] and log[2].r == "hyjal" and log[2].k == "hyjal|bob",
+        "migration : Bob (unique) associé à hyjal (%s)", tostring(log[2] and log[2].k))
+    check(log[3] and log[3].r == "hyjal" and log[3].k == "hyjal|arthas",
+        "migration : entrée « Arthas-Hyjal » associée (%s)", tostring(log[3] and log[3].k))
+    check((Cohors_DB.lc_mig or 0) == 2, "migration : drapeau de version posé")
+    local k1, a1 = Cohors_LCMigrate()
+    check(k1 == 0 and a1 == 0 and #log == 3 and log[1].ambig == true and log[2].k == "hyjal|bob",
+        "migration : relancée, aucun effet supplémentaire (idempotente)")
+    SlashCmdList["Cohors"]("loot")
+    local ebM
+    for i = #frames, 1, -1 do
+        if frames[i]._type == "EditBox" then ebM = frames[i]; break end
+    end
+    local htM = (ebM and ebM._text) or ""
+    check(htM:find("|7002|Bob-hyjal|3002|", 1, true) ~= nil
+        and htM:find("|7001|Arthas|3001|", 1, true) ~= nil
+        and htM:find("|7003|Arthas-hyjal|3003|", 1, true) ~= nil,
+        "migration : historique exporté avec les royaumes résolus (%s)", htM)
 elseif scenario == "wishlist" then
     -- v1.12.1 : un seul panneau à onglets — l'import se fait dans le champ partagé
     SlashCmdList["Cohors"]("wishlist")
