@@ -90,7 +90,7 @@ tools from being islands:
 ## Quick start
 
 ```bash
-git clone https://github.com/LostInTheBugs/cohors.git
+git clone --branch 2026.12.004 --depth 1 https://github.com/LostInTheBugs/cohors.git
 cd cohors
 cp .env.example .env     # set DATA_DIR (absolute path, same on host and container) + ADMIN_*
 docker compose up -d --build
@@ -122,9 +122,14 @@ published on every release tag by CI).
 For a guild: download two files and run the prebuilt images — nothing is compiled on the server.
 
 ```bash
-mkdir cohors && cd cohors
-curl -fsSLO https://raw.githubusercontent.com/LostInTheBugs/cohors/main/deploy/docker-compose.yml
-curl -fsSLo .env  https://raw.githubusercontent.com/LostInTheBugs/cohors/main/deploy/.env.example
+mkdir -p cohors && cd cohors
+if [ -e docker-compose.yml ] || [ -e .env ]; then
+  echo "docker-compose.yml or .env already exists: already installed? Nothing was modified. See Backups & updates." >&2
+  false
+else
+  curl -fsSLO https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.004/deploy/docker-compose.yml
+  curl -fsSLo .env  https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.004/deploy/.env.example
+fi
 # edit .env: DATA_DIR (absolute path, must exist and be writable by APP_UID), ADMIN_EMAIL /
 # ADMIN_PASSWORD (first admin account) and PUBLIC_BASE_URL
 $EDITOR .env
