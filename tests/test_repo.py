@@ -422,3 +422,15 @@ def test_readme_install_commands_pinned_and_safe():
     assert all(u == v for u in urls), f"URL raw non figée sur {v} : {urls}"
     assert f"git clone --branch {v} --depth 1 https://github.com/LostInTheBugs/cohors.git" in readme
     assert "if [ -e docker-compose.yml ] || [ -e .env ]; then" in readme
+
+
+def test_readme_quick_start_refuses_to_overwrite_an_existing_install():
+    """Un bloc collé ne doit jamais écraser un .env existant ni entrer dans une installation existante."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for block in re.findall(r"```(?:bash|sh)\n(.*?)```", readme, re.S):
+        for line in block.splitlines():
+            m = re.match(r"\s*cp\s+(.*\S)\s+\.env(?:\s|$)", line)
+            if m and ".env.example" in m.group(1):
+                assert "-n" in m.group(1).split(), f"cp .env.example .env sans -n : {line!r}"
+    assert "if [ -e cohors ]; then" in readme
+    assert "cp -n .env.example .env" in readme
