@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.005 - 2026-12-20
+
+### Fixed
+
+- Source-based installations (`build:` in `docker-compose.yml`): when an update fails and the
+  automatic rollback cannot restore the previous version, the copy of the previous source tree
+  is now kept in a persistent folder under `DATA_DIR`
+  (`<DATA_DIR>/update-backups/<timestamp>-<previous version>`) instead of a temporary directory
+  that may be wiped at reboot. The exact path of that copy is shown in the update panel and
+  written into the `<DATA_DIR>/update-hold` file, and the README gives the manual restore
+  procedure from that copy. For you: if a bad update cannot roll itself back, the previous
+  version can still be put back by hand, even after a reboot — the path to use is displayed
+  with the message — and your `.env` and data are left untouched. This point does not concern
+  Docker installations running the published images.
+- If `DATA_DIR` is placed inside the application folder anywhere other than `data/` (for
+  example `<app>/storage`), a source-based update is now refused before any download or write,
+  because the update's `rsync --delete` would erase the backup stored there. For you: nothing
+  is modified and the message says what to change (move `DATA_DIR` outside the application
+  folder or under `data/`), instead of an update silently deleting its own backup.
+
+### Changed
+
+- Documentation: the installation commands in the README are now frozen on the current version
+  (the `2026.12.005` tag, no longer `main`) and each installation block checks first and
+  refuses to run when a Cohors installation is already present; the `git clone` block uses
+  `cp -n` so an existing `.env` is never overwritten. For you: pasting the README commands on a
+  server that already runs Cohors can no longer overwrite your `.env` or your
+  `docker-compose.yml`.
+
 ## 2026.12.004 - 2026-12-20
 
 ### Fixed
