@@ -406,8 +406,28 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   state (`update-hold`) and **keeps the backup**: the status and the hold file both show its exact
   path. To restore by hand from that copy (the backup also survives a reboot, unlike `/tmp`):
 
+  Restore with the bundled tool (it refuses an empty, `/` or HOME path, any folder without a
+  `docker-compose.yml`, and an incomplete backup, and it prints a preview first):
+
+  ```sh
+  # from the repository root (the folder holding docker-compose.yml)
+  python3 deploy/restore-update.py --check                        # lists backups + safe preview, changes nothing
+  python3 deploy/restore-update.py --check --backup <backup-name> # preview a specific backup
+  python3 deploy/restore-update.py --apply <backup-name>          # restores with the updater exclusions, then up --build --wait
+  python3 deploy/restore-update.py --apply <backup-name> --unhold # same, and removes update-hold after success
+  ```
+
+  `<backup-name>` is a folder name under `<DATA_DIR>/update-backups/` (or its full path). The
+  updater exclusions (`.env`, `data/`, `.git`, `__pycache__`, `docker-compose.override.yml`) are
+  never overwritten, and `update-hold` is only deleted after a successful restore **with
+  `--unhold`**.
+
+  Annex — the bare rsync command, only if the script is unavailable (the guard refuses empty or
+  unsafe variables; an empty variable would otherwise expand to the wrong path behind `--delete`):
+
   ```sh
   # BACKUP = exact path shown in the status / update-hold; APP = repository root (WorkingDirectory)
+  [ -n "$BACKUP" ] && [ -n "$APP" ] && [ "$APP" != "/" ] && [ -d "$BACKUP" ] && [ -f "$APP/docker-compose.yml" ] || { echo "BACKUP/APP manquant ou invalide" >&2; exit 1; }
   rsync -a --delete --exclude .env --exclude data/ --exclude .git --exclude __pycache__ --exclude docker-compose.override.yml "$BACKUP/" "$APP/"
   docker compose up -d --build
   ```
