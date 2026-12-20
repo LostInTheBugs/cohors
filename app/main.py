@@ -662,6 +662,12 @@ from app.routers import me as _me_router  # noqa: E402
 app.include_router(_me_router.router)
 
 
+# Tableau de bord « Ce soir / À faire » — app/routers/today.py
+from app.routers import today as _today_router  # noqa: E402
+
+app.include_router(_today_router.router)
+
+
 # Butin des raids et donjons — app/services/loot.py
 from app.services.loot import _loot_loop  # noqa: E402
 

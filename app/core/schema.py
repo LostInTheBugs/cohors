@@ -448,6 +448,11 @@ def _init_db() -> None:
             """
         )
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_craft_recipes ON craft_recipes(crafter, item)")
+        # v2026.12.006-b3 — GET /api/me/today : dernier profil / dernière simulation d'un compte, et
+        # objets de ma wishlist fabricables par un artisan (jointure par item_id).
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sims_user ON sims(user_email, created)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profiles_user ON profiles(user_email, updated)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_craft_recipes_item ON craft_recipes(item_id)")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS game_recipes (
