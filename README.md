@@ -94,7 +94,7 @@ if [ -e cohors ]; then
   echo "cohors/ already exists: already installed? Nothing was modified. See Backups & updates." >&2
   false
 else
-  git clone --branch 2026.12.004 --depth 1 https://github.com/LostInTheBugs/cohors.git
+  git clone --branch 2026.12.005 --depth 1 https://github.com/LostInTheBugs/cohors.git
   cd cohors
   cp -n .env.example .env     # never overwrites an existing .env; set DATA_DIR (absolute path, same on host and container) + ADMIN_*
   docker compose up -d --build
@@ -132,8 +132,8 @@ if [ -e docker-compose.yml ] || [ -e .env ]; then
   echo "docker-compose.yml or .env already exists: already installed? Nothing was modified. See Backups & updates." >&2
   false
 else
-  curl -fsSLO https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.004/deploy/docker-compose.yml
-  curl -fsSLo .env  https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.004/deploy/.env.example
+  curl -fsSLO https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.005/deploy/docker-compose.yml
+  curl -fsSLo .env  https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.005/deploy/.env.example
 fi
 # edit .env: DATA_DIR (absolute path, must exist and be writable by APP_UID), ADMIN_EMAIL /
 # ADMIN_PASSWORD (first admin account) and PUBLIC_BASE_URL
@@ -420,7 +420,7 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
 
 ## Version
 
-Current version: `2026.12.004` (see [releases](https://github.com/LostInTheBugs/cohors/releases)).
+Current version: `2026.12.005` (see [releases](https://github.com/LostInTheBugs/cohors/releases)).
 Versions follow CalVer `YEAR.MONTH.BUILD` — `2026.09.149` is the 149th build of September 2026;
 corrections add a `-cN` suffix (`2026.09.149-c2`).
 
