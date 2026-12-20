@@ -2,6 +2,45 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.004 - 2026-12-20
+
+### Fixed
+
+- An update is now only declared successful when its services are healthy, not merely running
+  the right version. During an update Cohors waits for the services' declared healthchecks
+  (the app's health endpoint and the worker's socket) to pass; a service that stays unhealthy
+  until the timeout fails the update and triggers the automatic rollback. For you: a release
+  that starts but does not actually serve the site can no longer be reported as successful —
+  Cohors goes back to the version that worked.
+- Source-based installations (`build:` in `docker-compose.yml`) now get the same health wait
+  and a real rollback: the current source tree is backed up (without `.env`, `data/` or
+  `.git`), the new release is built and waited on, and if it does not become healthy the
+  previous tree is restored, rebuilt and waited on in turn. For you: guilds that build from
+  source are protected like image-based ones — a bad release puts the working version back,
+  and your `.env` and data are left untouched.
+- Docker Compose v2.1.1 or newer is required for updates: on an older Compose the updater
+  refuses before pulling or starting anything and says what to upgrade. For you: no
+  half-applied update on an old host — you get a clear message telling you to update Docker
+  Compose instead.
+- Healthchecks now probe every 5 seconds instead of 30 and work on older Docker Engines
+  (tested on 20.10 and 24.0). The environment variable `UPDATE_WAIT_TIMEOUT` (180 seconds by
+  default) sets how long the updater waits for the services to become healthy. For you: a
+  healthy update is noticed quickly, and the wait can be raised if your server needs more
+  time.
+
+### Changed
+
+- Image-based guilds already installed: the updater does not modify your `docker-compose.yml`,
+  only `.env`. Your services keep the old `interval: 30s` probes, so an update may wait about
+  30 seconds longer before being declared successful. This is harmless. If you want the new
+  5-second probes, download the current compose file again from the repository (as in the
+  README installation instructions) in the folder that holds your `docker-compose.yml`:
+  `curl -fsSLO https://raw.githubusercontent.com/LostInTheBugs/cohors/main/deploy/docker-compose.yml`
+  then `docker compose up -d`. Your `.env` and data stay as they are.
+- Maintenance: the CI now has an update integration test running against a real Docker daemon
+  and the GitHub Actions used by the workflows were updated. For you: nothing to do — future
+  updates are tested on real Docker before shipping.
+
 ## 2026.12.003 - 2026-12-19
 
 ### Fixed
