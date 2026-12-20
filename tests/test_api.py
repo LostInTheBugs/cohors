@@ -618,6 +618,116 @@ def test_upd_tick_auto_apply_respects_sims(monkeypatch):
     c.post("/api/admin/updates", json={"values": {"upd_apply_auto": "0"}})
 
 
+def test_upd_vtuple_orders_beta_and_corrective_versions():
+    vt = UPD._upd_vtuple
+    ordered = ["2026.12.005", "2026.12.006-b1", "2026.12.006-b2", "2026.12.006-b9",
+               "2026.12.006-b10", "2026.12.006", "2026.12.006-c1", "2026.12.006-c2",
+               "2026.12.006-c10", "2026.12.007-b1"]
+    for a, b in zip(ordered, ordered[1:]):
+        assert vt(a) < vt(b), (a, b)
+    assert vt("2026.12.006-b1") != vt("2026.12.006")
+    assert vt("version-inconnue") < vt("2026.12.001")
+    assert vt("") < vt("2026.12.001")
+
+
+def test_version_re_accepts_beta_and_refuses_other_formats():
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("cohors_apply_update", SRC_DIR / "deploy/apply-update.py")
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for ok in ("2026.12.006", "2026.12.006-b1", "2026.12.006-b10", "2026.12.006-c2"):
+        assert mod.VERSION_RE.match(ok), ok
+        assert UPD._UPD_TAG_RE.match(ok), ok
+    for bad in ("2026.12.006-beta1", "v2026.12.006", "2026.12.006-b", "2026.12.006-b1x",
+                "2026.12.6", "2026.12.006-", "2026.12.006-b1-c1", "2026.12.006-B1", ""):
+        assert not mod.VERSION_RE.match(bad), bad
+        assert not UPD._UPD_TAG_RE.match(bad), bad
+
+
+def test_upd_channel_setting_default_and_bounds():
+    c = _admin_client("upd-chan@test.local", "10.99.41.1")
+    st = c.get("/api/admin/updates").json()["state"]
+    assert st["settings"]["update_channel"] == "stable"      # stable par défaut
+    assert c.post("/api/admin/updates", json={"values": {"update_channel": "nuit"}}).status_code == 400
+    st = c.post("/api/admin/updates", json={"values": {"update_channel": "beta"}}).json()["state"]
+    assert st["settings"]["update_channel"] == "beta"
+    c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}})
+
+
+def test_upd_stable_channel_ignores_prerelease(monkeypatch):
+    c = _admin_client("upd-stab@test.local", "10.99.41.2")
+    c.post("/api/admin/updates", json={"values": {"update_channel": "stable", "upd_check_h": "0"}})
+    monkeypatch.setattr(UPD, "VERSION", "2026.12.005")
+
+    def no_beta():
+        raise AssertionError("la liste des releases bêta ne doit jamais être appelée en stable")
+    monkeypatch.setattr(UPD, "_upd_list_releases", no_beta)
+    monkeypatch.setattr(UPD, "_upd_latest_release",
+                        lambda: {"version": "2026.12.005", "published_at": "", "url": ""})
+    st = c.post("/api/admin/updates/check").json()["state"]
+    # /releases/latest ne renvoie jamais une pré-release : la bêta 2026.12.006-b1 n'est pas vue
+    assert st["latest"]["version"] == "2026.12.005" and st["available"] is False
+
+
+def test_upd_beta_channel_takes_prerelease_then_newer_stable(monkeypatch):
+    c = _admin_client("upd-beta@test.local", "10.99.41.3")
+    c.post("/api/admin/updates", json={"values": {"update_channel": "beta", "upd_check_h": "0"}})
+    monkeypatch.setattr(UPD, "VERSION", "2026.12.005")
+    rels = [{"version": "2026.12.005", "published_at": "", "url": "", "prerelease": False},
+            {"version": "2026.12.006-b1", "published_at": "", "url": "", "prerelease": True}]
+    monkeypatch.setattr(UPD, "_upd_list_releases", lambda: rels)
+    st = c.post("/api/admin/updates/check").json()["state"]
+    assert st["latest"]["version"] == "2026.12.006-b1" and st["available"] is True
+    # une stable plus récente que la dernière bêta doit aussi être proposée
+    monkeypatch.setattr(UPD, "_upd_list_releases",
+                        lambda: rels + [{"version": "2026.12.006", "published_at": "", "url": "",
+                                         "prerelease": False}])
+    st = c.post("/api/admin/updates/check").json()["state"]
+    assert st["latest"]["version"] == "2026.12.006" and st["available"] is True
+    c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}})
+
+
+def test_upd_beta_to_stable_never_downgrades_and_auto_apply_follows_channel(monkeypatch):
+    c = _admin_client("upd-back@test.local", "10.99.41.4")
+    c.post("/api/admin/updates", json={"values": {"update_channel": "beta", "upd_check_h": "0",
+                                                  "upd_apply_auto": "1"}})
+    monkeypatch.setattr(UPD, "VERSION", "2026.12.006-b1")
+    monkeypatch.setattr(UPD, "_upd_list_releases", lambda: [
+        {"version": "2026.12.006-b1", "published_at": "", "url": "", "prerelease": True},
+        {"version": "2026.12.005", "published_at": "", "url": "", "prerelease": False}])
+    st = c.post("/api/admin/updates/check").json()["state"]
+    assert st["latest"]["version"] == "2026.12.006-b1" and st["available"] is False
+    # passage en stable : la cible bêta mémorisée est ignorée, /releases/latest = 2026.12.005
+    c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}})
+    monkeypatch.setattr(UPD, "_upd_latest_release",
+                        lambda: {"version": "2026.12.005", "published_at": "", "url": ""})
+    st = c.get("/api/admin/updates").json()["state"]
+    assert st["latest"] is None and st["available"] is False
+    st = c.post("/api/admin/updates/check").json()["state"]
+    assert st["latest"]["version"] == "2026.12.005" and st["available"] is False   # aucun retour arrière
+    # la prochaine stable plus récente que la bêta installée est proposée
+    monkeypatch.setattr(UPD, "_upd_latest_release",
+                        lambda: {"version": "2026.12.006", "published_at": "", "url": ""})
+    st = c.post("/api/admin/updates/check").json()["state"]
+    assert st["latest"]["version"] == "2026.12.006" and st["available"] is True
+
+    # l'application automatique suit le canal choisi (bêta)
+    monkeypatch.setattr(UPD, "VERSION", "2026.12.005")
+    c.post("/api/admin/updates", json={"values": {"update_channel": "beta"}})
+    monkeypatch.setattr(UPD, "_upd_list_releases", lambda: [
+        {"version": "2026.12.005", "published_at": "", "url": "", "prerelease": False},
+        {"version": "2026.12.006-b1", "published_at": "", "url": "", "prerelease": True}])
+    with M._db_lock, M._db() as conn:
+        conn.execute("UPDATE sims SET status='done' WHERE status IN ('queued','running')")
+    UPD._upd_run_check()
+    if UPD._UPD_REQUEST.exists():
+        UPD._UPD_REQUEST.unlink()
+    UPD._upd_tick()
+    assert json.loads(UPD._UPD_REQUEST.read_text(encoding="utf-8"))["version"] == "2026.12.006-b1"
+    UPD._UPD_REQUEST.unlink()
+    c.post("/api/admin/updates", json={"values": {"update_channel": "stable", "upd_apply_auto": "0"}})
+
+
 def test_applier_script_refuses_bad_version_and_signals_heartbeat(tmp_path):
     import shutil as _sh
     import subprocess as _sp

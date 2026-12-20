@@ -4,6 +4,7 @@ on:
     tags:
       - "20[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9]"
       - "20[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9]-c*"
+      - "20[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9]-b*"
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,9 +33,12 @@ jobs:
         id: meta
         with:
           images: ${{ matrix.images }}
+          flavor: |
+            latest=false
           tags: |
             type=ref,event=tag
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-b') }}
+            type=raw,value=beta,enable=${{ contains(github.ref_name, '-b') }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .

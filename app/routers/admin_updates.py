@@ -7,7 +7,8 @@ from pydantic import BaseModel
 from app.core.auth import _require_admin
 from app.core.config import VERSION
 from app.services.updates import (
-    UPD_CHECK_VALUES, _UPD_REQUEST, _upd_request_write, _upd_run_check, _upd_set, _upd_state,
+    UPD_CHANNELS, UPD_CHECK_VALUES, _UPD_REQUEST, _upd_request_write, _upd_run_check, _upd_set,
+    _upd_state,
 )
 
 router = APIRouter()
@@ -41,6 +42,10 @@ def api_admin_updates_save(payload: UpdateSettings, request: Request):
         elif key == "upd_apply_auto":
             if str(value) not in ("0", "1"):
                 raise HTTPException(400, "Application automatique : 0 ou 1 attendu")
+            clean[key] = str(value)
+        elif key == "update_channel":
+            if str(value) not in UPD_CHANNELS:
+                raise HTTPException(400, "Canal de mise à jour : stable ou beta attendu")
             clean[key] = str(value)
     if clean:
         _upd_set(clean)

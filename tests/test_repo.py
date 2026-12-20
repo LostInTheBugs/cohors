@@ -7,8 +7,18 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_version_format():
+    """CalVer, suffixe -cN (correction) ou -bN (pré-release) ; rien d'autre."""
     v = (ROOT / "VERSION").read_text().strip()
-    assert re.fullmatch(r"\d{4}\.\d{2}\.\d{3}(-c\d+)?", v), v
+    assert re.fullmatch(r"\d{4}\.\d{2}\.\d{3}(?:-[bc]\d+)?", v), v
+
+
+def _latest_stable_version() -> str:
+    """Dernière version STABLE du CHANGELOG (sans suffixe -bN ni -cN)."""
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    for m in re.finditer(r"^## (\S+)", text, re.M):
+        if re.fullmatch(r"\d{4}\.\d{2}\.\d{3}", m.group(1)):
+            return m.group(1)
+    raise AssertionError("aucune version stable dans CHANGELOG.md")
 
 
 def test_changelog_has_current_version():
@@ -465,16 +475,35 @@ def test_addon_harness_step_fails_on_scenario_error():
 
 
 def test_readme_install_commands_pinned_and_safe():
-    """Les commandes d'installation du README sont figées sur VERSION (jamais main)
+    """Les commandes d'installation du README sont figées sur la dernière version STABLE
+    (jamais main, jamais une bêta : le README de main ne pointe pas vers une pré-release)
     et refusent d'écraser une installation existante."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     v = (ROOT / "VERSION").read_text().strip()
+    stable = _latest_stable_version()
+    if not re.search(r"-[bc]\d+$", v):
+        assert stable == v, f"dernière stable du CHANGELOG ({stable}) ≠ VERSION ({v})"
     assert "raw.githubusercontent.com/LostInTheBugs/cohors/main/" not in readme
     urls = re.findall(r"raw\.githubusercontent\.com/LostInTheBugs/cohors/([^/]+)/", readme)
     assert urls, "commandes d'installation absentes du README"
-    assert all(u == v for u in urls), f"URL raw non figée sur {v} : {urls}"
-    assert f"git clone --branch {v} --depth 1 https://github.com/LostInTheBugs/cohors.git" in readme
+    assert all(u == stable for u in urls), f"URL raw non figée sur la stable {stable} : {urls}"
+    assert f"git clone --branch {stable} --depth 1 https://github.com/LostInTheBugs/cohors.git" in readme
+    assert f"Current version: `{stable}`" in readme
     assert "if [ -e docker-compose.yml ] || [ -e .env ]; then" in readme
+
+
+def test_workflows_handle_beta_prereleases():
+    """Une bêta « -bN » déclenche release.yml (prerelease: true) et image.yml publie
+    :<version> et :beta, jamais :latest (ligne latest conditionnée + flavor latest=false)."""
+    rel = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    img = (ROOT / ".github/workflows/image.yml").read_text(encoding="utf-8")
+    pat = '"20[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9]-b*"'
+    assert pat in rel, "tag -b* absent de release.yml"
+    assert pat in img, "tag -b* absent de image.yml"
+    assert "prerelease: ${{ contains(github.ref_name, '-b') }}" in rel
+    assert "type=raw,value=latest,enable=${{ !contains(github.ref_name, '-b') }}" in img
+    assert "type=raw,value=beta,enable=${{ contains(github.ref_name, '-b') }}" in img
+    assert re.search(r"^\s*latest=false\s*$", img, re.M), "flavor latest=false manquant"
 
 
 def test_readme_quick_start_refuses_to_overwrite_an_existing_install():
