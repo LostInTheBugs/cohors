@@ -14,6 +14,13 @@ The last P field (v2026.10.048) is the raid loot received in the last 30 days (h
 the add-on) — an older add-on reads it as part of the slot list and ignores it.
 CohorsLC2 (addon 1.17.0) adds the realm slug as the 9th P field: the character identity is
 « royaume|nom », complete and canonical (app.core.identity). The add-on still reads CohorsLC1.
+
+Transition: add-on 1.16.1 (still installed for many officers) only accepts an export whose first
+line is « CohorsLC1 ». `council_export_lc1` produces that legacy text — the pre-1.17 format: P
+lines without the realm field. Because an add-on 1.16.1 cannot tell two same-name characters on
+two realms apart, any name present on more than one realm is NOT exported in LC1 (otherwise its
+loot summary would attribute one character's wishlist to the other); the call returns the number
+of characters left out so the page can say so.
 """
 from __future__ import annotations
 
@@ -28,14 +35,15 @@ from app.services.readiness import READY_MAX_AGE, READY_MIN_LEVEL, _tier, _track
 from app.services.wishlist import _bis_by_user
 
 LC_FORMAT = "CohorsLC2"
+LC1_FORMAT = "CohorsLC1"
 
 
 def _clean(s) -> str:
     return " ".join(str(s or "").replace("|", " ").replace(";", " ").replace("=", " ").split())[:60]
 
 
-def council_export(guild: str = "") -> str:
-    """Texte « CohorsLC2 » (voir le docstring du module)."""
+def _export_parts(guild: str = ""):
+    """Tronc commun aux deux formats : (lignes d'en-tête H/U, personnages, lignes W)."""
     cutoff = time.time() - READY_MAX_AGE
     with _db_lock, _db() as conn:
         snaps = conn.execute(
@@ -67,9 +75,10 @@ def council_export(guild: str = "") -> str:
         if w["user_email"] not in ukey:
             ukey[w["user_email"]] = f"u{len(ukey) + 1}"
             udisp[w["user_email"]] = users.get(w["user_email"], "")
-    lines = [LC_FORMAT, f"H|{int(time.time())}|{track}|{_clean(guild)}"]
+    base = [f"H|{int(time.time())}|{track}|{_clean(guild)}"]
     for email, k in sorted(ukey.items(), key=lambda kv: int(kv[1][1:])):
-        lines.append(f"U|{k}|{_clean(udisp.get(email))}")
+        base.append(f"U|{k}|{_clean(udisp.get(email))}")
+    players = []
     for sr in sorted(snaps, key=lambda r: r["name"]):
         try:
             d = json.loads(sr["data"]) or {}
@@ -85,13 +94,47 @@ def council_export(guild: str = "") -> str:
         t = _tier(d, False) or {}
         realm = realm_slug(sr["realm"])
         email = owner_of.get(char_key(sr["name"], realm))
-        lines.append("P|%s|%s|%s|%d|%d|%s|%d|%s" % (
-            _clean(sr["name"]), CLASS_KEY_FR.get(d.get("class") or "", ""), ukey.get(email, "") if email else "",
-            int(t.get("n") or 0), int(t.get("of") or 0), ";".join(slots),
-            got.get(char_key(sr["name"], realm), 0), realm))
+        name = _clean(sr["name"])
+        cls = CLASS_KEY_FR.get(d.get("class") or "", "")
+        uk = ukey.get(email, "") if email else ""
+        got_n = got.get(char_key(sr["name"], realm), 0)
+        players.append({
+            "name": name, "realm": realm,
+            "p2": "P|%s|%s|%s|%d|%d|%s|%d|%s" % (name, cls, uk, int(t.get("n") or 0),
+                                                 int(t.get("of") or 0), ";".join(slots), got_n, realm),
+            "p1": "P|%s|%s|%s|%d|%d|%s|%d" % (name, cls, uk, int(t.get("n") or 0),
+                                             int(t.get("of") or 0), ";".join(slots), got_n),
+        })
+    wlines = []
     for w in wishes:
         b = (bis.get(w["user_email"]) or {}).get(int(w["item_id"]))
-        lines.append("W|%d|%s|%d|%s|%d" % (int(w["item_id"]), ukey[w["user_email"]], 1 if w["prio"] else 0,
-                                           ("%.1f" % float(b.get("gain") or 0)) if b else "0",
-                                           tmins.get(w["track"] or "myth", tmins["myth"])))
+        wlines.append("W|%d|%s|%d|%s|%d" % (int(w["item_id"]), ukey[w["user_email"]], 1 if w["prio"] else 0,
+                                            ("%.1f" % float(b.get("gain") or 0)) if b else "0",
+                                            tmins.get(w["track"] or "myth", tmins["myth"])))
+    return base, players, wlines
+
+
+def council_export(guild: str = "") -> str:
+    """Texte « CohorsLC2 » (voir le docstring du module)."""
+    base, players, wlines = _export_parts(guild)
+    lines = [LC_FORMAT] + base + [p["p2"] for p in players] + wlines
     return "\n".join(lines) + "\n"
+
+
+def council_export_lc1(guild: str = "") -> tuple[str, int, list[str]]:
+    """Export de transition « CohorsLC1 » pour les add-ons 1.16.1 restés en place.
+
+    Renvoie (texte, nombre de personnages omis, noms omis). Un nom présent sur plusieurs royaumes
+    n'est jamais exporté en LC1 : l'ancien add-on ne connaît pas les royaumes et confondrait les
+    deux personnages (c'était le bug corrigé par CohorsLC2). Les lignes W restent : elles ne
+    portent qu'un compte (u1, u2…), pas de nom de personnage.
+    """
+    base, players, wlines = _export_parts(guild)
+    realms_by_name: dict[str, set[str]] = {}
+    for p in players:
+        realms_by_name.setdefault(p["name"].lower(), set()).add(p["realm"])
+    dups = {n for n, rs in realms_by_name.items() if len(rs) > 1}
+    kept = [p for p in players if p["name"].lower() not in dups]
+    omitted = [p for p in players if p["name"].lower() in dups]
+    lines = [LC1_FORMAT] + base + [p["p1"] for p in kept] + wlines
+    return "\n".join(lines) + "\n", len(omitted), sorted({p["name"] for p in omitted})

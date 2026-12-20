@@ -3481,6 +3481,37 @@ def test_identity_realm_slugs_and_loot_migration():
             conn.execute("DELETE FROM char_links WHERE user_email IN (?,?,?)", mails)
 
 
+def test_loot_council_export_lc1_transition_omits_homonyms():
+    """Export de transition CohorsLC1 : homonymes omis et comptés ; l'export par défaut reste LC2."""
+    now = time.time()
+    with M._db_lock, M._db() as conn:
+        for rl, cls, nm in (("hyjal", "Guerrier", "dupnom"), ("conseil-des-ombres", "Mage", "dupnom"),
+                            ("hyjal", "Prêtre", "uniqueun")):
+            conn.execute("INSERT INTO char_snapshots (realm, name, day, ts, data)"
+                         " VALUES (?, ?, '2026-12-20', ?, ?)",
+                         (rl, nm, now, json.dumps({"class": cls, "level": 90, "ilvl": 300, "items": []})))
+        conn.execute("INSERT INTO char_links (user_email, realm, name, display, is_main, created)"
+                     " VALUES ('lc1@test.local', 'hyjal', 'uniqueun', 'UniqueUn', 1, 0)")
+    try:
+        c = _admin_client("lc1-admin@test.local", "10.99.60.19")
+        r = c.get("/api/loot/export?format=lc1")
+        assert r.status_code == 200
+        assert r.headers["x-cohors-lc-format"] == "CohorsLC1" and r.headers["x-cohors-lc-omitted"] == "2"
+        lines = r.text.splitlines()
+        assert lines[0] == "CohorsLC1"
+        assert not any(l.startswith("P|dupnom|") for l in lines)          # homonyme : jamais exporté en LC1
+        assert [l for l in lines if l.startswith("P|")] == ["P|uniqueun|Priest|u1|0|0||0"]
+        d = c.get("/api/loot/export")
+        assert d.headers["x-cohors-lc-format"] == "CohorsLC2" and d.headers["x-cohors-lc-omitted"] == "0"
+        dl = d.text.splitlines()
+        assert dl[0] == "CohorsLC2" and len([l for l in dl if l.startswith("P|dupnom|")]) == 2
+        assert any(l.startswith("P|dupnom|") and l.endswith("|hyjal") for l in dl)
+    finally:
+        with M._db_lock, M._db() as conn:
+            conn.execute("DELETE FROM char_snapshots WHERE name IN ('dupnom', 'uniqueun')")
+            conn.execute("DELETE FROM char_links WHERE user_email='lc1@test.local'")
+
+
 def test_loot_council_export_lc2_realms():
     """CohorsLC2 : deux homonymes sur deux royaumes = deux lignes P, chacune avec son royaume."""
     now = time.time()

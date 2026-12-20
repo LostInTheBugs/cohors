@@ -173,9 +173,12 @@
       <div class="tsec">
         <h4>📦 Loot council — avant le raid</h4>
         <div class="row">
-          <button class="small ghost" id="lcbtn" title="Avant le raid : qui veut quel objet, iLvl portés et sets, à coller dans l'addon (onglet Loot)">📦 Export loot (addon)</button>
-          <span class="meta" id="lcmsg">Loot council : en jeu, /cohors loot → colle l'export → « Importer ». Au survol d'un objet, l'addon montre qui en a besoin.</span>
+          <button class="small ghost" id="lcbtn" title="Avant le raid : qui veut quel objet, iLvl portés et sets, à coller dans l'addon (onglet Loot)">📦 Export loot (addon 1.17.0)</button>
+          <button class="small ghost" id="lcbtn1" title="Export pour un addon resté en 1.16.1 (CohorsLC1) : les personnages dont le nom existe sur plusieurs royaumes sont omis">📦 Export ancien addon (1.16.1, LC1)</button>
+          <a class="small ghost" href="/api/addon" download>⬇️ Télécharger l'addon</a>
         </div>
+        <div class="meta" id="lcver">Format par défaut : CohorsLC2 — <b>addon 1.17.0 requis</b> (<a href="/api/addon">télécharger l'addon</a>). L'export « ancien addon » (CohorsLC1) reste proposé pour les addons 1.16.1 : il omet les personnages dont le nom existe sur plusieurs royaumes.</div>
+        <div class="row"><span class="meta" id="lcmsg">Loot council : en jeu, /cohors loot → colle l'export → « Importer ». Au survol d'un objet, l'addon montre qui en a besoin.</span></div>
         <textarea id="lctext" rows="3" class="hidden" readonly></textarea>
       </div>
       <div class="tsec">
@@ -572,19 +575,28 @@ $("#gbtn-text").addEventListener("click", () => {
 });
 
 
-$("#lcbtn").addEventListener("click", async () => {
+async function lcExport(url) {
   try {
-    const r = await fetch("/api/loot/export");
+    const r = await fetch(url);
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.detail || "Erreur API"); }
     const txt = await r.text();
+    const fmt = r.headers.get("X-Cohors-LC-Format") || "CohorsLC2";
+    const om = parseInt(r.headers.get("X-Cohors-LC-Omitted") || "0", 10) || 0;
     const ta = $("#lctext");
     ta.value = txt; ta.classList.remove("hidden"); ta.focus(); ta.select();
     let copied = false;
     try { await navigator.clipboard.writeText(txt); copied = true; } catch (e) { /* copie manuelle */ }
     const n = (txt.match(/^P\|/gm) || []).length, w = new Set((txt.match(/^W\|(\d+)/gm) || [])).size;
-    $("#lcmsg").textContent = `${n} joueur(s), ${w} objet(s) en wishlist — ` + (copied ? "copié ✓, colle-le dans l'addon." : "sélectionné : Ctrl+C puis colle-le dans l'addon.");
+    let m = `${fmt} : ${n} joueur(s), ${w} objet(s) en wishlist — ` + (copied ? "copié ✓, colle-le dans l'addon." : "sélectionné : Ctrl+C puis colle-le dans l'addon.");
+    if (fmt === "CohorsLC1") {
+      m += om ? ` ⚠ ${om} personnage(s) omis : nom présent sur plusieurs royaumes (un addon 1.16.1 ne sait pas les distinguer) — mets l'addon à jour (1.17.0) pour les exporter.`
+              : " Aucun personnage omis.";
+    }
+    $("#lcmsg").textContent = m;
   } catch (e) { $("#lcmsg").textContent = "Erreur : " + e.message; }
-});
+}
+$("#lcbtn").addEventListener("click", () => lcExport("/api/loot/export"));
+$("#lcbtn1").addEventListener("click", () => lcExport("/api/loot/export?format=lc1"));
 
 $("#lhbtn").addEventListener("click", async () => {
   const t = $("#lhtext").value.trim();

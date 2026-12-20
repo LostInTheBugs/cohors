@@ -412,7 +412,10 @@ end
 os = nil
 io = nil
 
-local chunk, lerr = loadfile("addon/Cohors/Cohors.lua")
+-- COHORS_ADDON : chemin d'un autre Cohors.lua (ex. l'addon 1.16.1 extrait du tag 2026.12.005)
+-- pour vérifier ce que voit un officier resté sur l'ancien addon.
+local addon_path = (getenv and getenv("COHORS_ADDON")) or "addon/Cohors/Cohors.lua"
+local chunk, lerr = loadfile(addon_path)
 if not chunk then
     print("[ÉCHEC] loadfile : " .. tostring(lerr))
     exitfn(1)
@@ -842,6 +845,24 @@ elseif scenario == "lc1compat" then
     local LC = table.concat(Cohors_LCSummary(6203, "|Hitem:6203|h[Casque]|h") or {}, "\n")
     check(LC:find("Carl +55", 1, true) ~= nil,
         "lc1compat : Carl (inconnu du registre, seul du nom dans le groupe) associé (%s)", LC)
+elseif scenario == "oldaddon" then
+    -- Transition : à lancer avec l'ANCIEN addon 1.16.1 (COHORS_ADDON=<Cohors.lua du tag 2026.12.005>).
+    -- Il refuse un export CohorsLC2 avec « en-tête CohorsLC1 introuvable », message qui accuse à
+    -- tort l'officier d'avoir mal copié ; le site propose donc l'export de transition CohorsLC1.
+    SlashCmdList["Cohors"]("loot")
+    local ebO
+    for i = #frames, 1, -1 do
+        if frames[i]._type == "EditBox" then ebO = frames[i]; break end
+    end
+    paste(ebO, table.concat({
+        "CohorsLC2", "H|1790000000|305|Ma Guilde", "U|u1|Arthas",
+        "P|arthas|Warrior|u1|0|5|HEAD=300|0|hyjal",
+        "W|6101|u1|0|0|0",
+    }, "\n"))
+    Cohors_LCImport()
+    check(chat_has("import loot refusé — en-tête « CohorsLC1 » introuvable"),
+        "oldaddon 1.16.1 : un export CohorsLC2 est refusé avec « en-tête CohorsLC1 introuvable »")
+    check(not chat_has("export loot importé"), "oldaddon 1.16.1 : aucun joueur importé depuis un CohorsLC2")
 elseif scenario == "migration" then
     -- v1.17.0 : anciennes SavedVariables — unique → associé, plusieurs → ambigu, idempotente
     local log = Cohors_DB.lc_log or {}
