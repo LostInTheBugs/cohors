@@ -260,6 +260,27 @@ def _upd_request_write(version: str, by: str) -> None:
         encoding="utf-8")
 
 
+def _upd_auto_apply(st: dict) -> dict:
+    """Application automatique après une vérification : dépose la demande si une version est
+    disponible, l'option active et aucune demande en cours. Appelé par la cadence de fond ET
+    par le changement de canal (même suite qu'après « Vérifier maintenant »)."""
+    if not (st["available"] and st["settings"]["upd_apply_auto"] and not st["request"]):
+        return st
+    if _UPD_HOLD.exists():
+        _job_status_set("update", detail="mise à jour bloquée — intervention requise (update-hold)")
+        return st
+    if str(st["applier"].get("failed") or "") == st["latest"]["version"]:
+        _job_status_set("update",
+                        detail=f"mise à jour {st['latest']['version']} en échec — nouvelle demande manuelle requise")
+        return st
+    if _upd_sims_busy():
+        _job_status_set("update", detail="mise à jour en attente — simulation en cours")
+        return st
+    _upd_request_write(st["latest"]["version"], "application automatique")
+    _job_status_set("update", detail=f"mise à jour {st['latest']['version']} demandée (automatique)")
+    return _upd_state()
+
+
 def _upd_tick() -> None:
     """Cadence de vérification + application automatique (appelé par la boucle de fond)."""
     try:
@@ -271,19 +292,7 @@ def _upd_tick() -> None:
                            or time.time() - st["check"]["last_at"] >= check_h * 3600)
     if due:
         st = _upd_run_check()
-    if st["available"] and st["settings"]["upd_apply_auto"] and not st["request"]:
-        if _UPD_HOLD.exists():
-            _job_status_set("update", detail="mise à jour bloquée — intervention requise (update-hold)")
-            return
-        if str(st["applier"].get("failed") or "") == st["latest"]["version"]:
-            _job_status_set("update",
-                            detail=f"mise à jour {st['latest']['version']} en échec — nouvelle demande manuelle requise")
-            return
-        if _upd_sims_busy():
-            _job_status_set("update", detail="mise à jour en attente — simulation en cours")
-            return
-        _upd_request_write(st["latest"]["version"], "application automatique")
-        _job_status_set("update", detail=f"mise à jour {st['latest']['version']} demandée (automatique)")
+    _upd_auto_apply(st)
 
 
 def _update_loop() -> None:
