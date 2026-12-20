@@ -34,3 +34,23 @@ jobs:
         run: |
           npm install --no-save --no-package-lock --no-audit --no-fund eslint@9 globals@15
           node tools/lint-js.mjs
+
+  # Les tests unitaires simulent docker en mémoire. Ce job exécute deploy/apply-update.py
+  # contre un VRAI Docker + compose v2 (registre local, images minimales) pour prouver que
+  # pull_policy, labels OCI, `compose ps -q` et le retour arrière se comportent comme prévu.
+  update-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Docker et compose disponibles
+        run: |
+          docker version --format 'docker {{.Server.Version}}'
+          docker compose version
+      - name: Intégration updater — vrai Docker (tests/integration/update_docker.sh)
+        run: bash tests/integration/update_docker.sh
