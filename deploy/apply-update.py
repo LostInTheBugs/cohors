@@ -18,7 +18,11 @@ Modes :
     des échecs explicites — le panneau ne doit jamais annoncer une version qui ne tourne
     pas. L'épinglage rend le retour arrière possible ;
   - sources (`build:` dans docker-compose.yml) : archive de la version demandée téléchargée
-    depuis GitHub, synchronisée (rsync, hors `.env`/`data/`), puis `up -d --build`.
+    depuis GitHub, arborescence actuelle sauvegardée (hors `.env`/`data/`), rsync, puis
+    `up -d --remove-orphans --build --wait --wait-timeout <N>` — même attente de santé et
+    même refus préalable d'un Compose sans `--wait` que le mode images. Un service malade
+    est un ÉCHEC : l'arborescence précédente est restaurée et reconstruite avec la même
+    attente ; si ce retour arrière échoue, `update-hold` est créé (intervention requise).
 
 Retour arrière (mode images) : la version précédemment tournée est DEMANDÉE explicitement
 (`COHORS_TAG=<ancienne>` épinglé dans `.env`, puis `up` ; Compose télécharge l'image si elle
@@ -132,14 +136,18 @@ def wait_timeout() -> int:
     return WAIT_TIMEOUT_DEFAULT
 
 
-def _compose_up_wait_cmd() -> list[str]:
+def _compose_up_wait_cmd(*, build: bool = False) -> list[str]:
     """Commande `up` de la mise à jour ET du retour arrière. `--wait` attend que chaque
     service soit « healthy » (ceux sans healthcheck : « running ») ; Compose sort en erreur
     (code 1) si un service devient « unhealthy » ou dépasse `--wait-timeout` (doc
     `docker compose up` : « If the process encounters an error, the exit code for this
-    command is 1 »)."""
-    return ["docker", "compose", "up", "-d", "--remove-orphans", "--wait",
-            "--wait-timeout", str(wait_timeout())]
+    command is 1 »). `build=True` (mode sources) ajoute `--build` : la même attente de
+    santé s'applique à l'image reconstruite."""
+    cmd = ["docker", "compose", "up", "-d", "--remove-orphans"]
+    if build:
+        cmd.append("--build")
+    cmd += ["--wait", "--wait-timeout", str(wait_timeout())]
+    return cmd
 
 
 def compose_supports_wait() -> bool:
@@ -150,12 +158,12 @@ def compose_supports_wait() -> bool:
     return "--wait" in out and "--wait-timeout" in out
 
 
-def _up_with_wait() -> None:
+def _up_with_wait(*, build: bool = False) -> None:
     """`up` qui attend la santé des services. Un service « unhealthy » ou hors délai fait
     échouer Compose : le message nomme la cause d'après sa sortie (« container … is
     unhealthy ») au lieu d'un code de retour brut."""
     try:
-        run(_compose_up_wait_cmd())
+        run(_compose_up_wait_cmd(build=build))
     except RuntimeError as exc:
         detail = str(exc)
         low = detail.lower()
@@ -395,34 +403,83 @@ def _safe_members(tar) -> list:
     return safe
 
 
+# Exclusions rsync du mode sources : ni les données, ni la config locale, ni l'historique
+# git ne sont remplacés (mêmes listes pour la sauvegarde, la synchro et le retour arrière).
+SOURCE_EXCLUDES = [".env", "data/", ".git", "__pycache__", "docker-compose.override.yml"]
+
+
+def _rsync_excludes() -> list[str]:
+    args: list[str] = []
+    for item in SOURCE_EXCLUDES:
+        args += ["--exclude", item]
+    return args
+
+
+def _restore_source_tree(backup: Path) -> str:
+    """Retour arrière du mode sources : remet l'arborescence sauvegardée avant la synchro
+    (rsync --delete, mêmes exclusions qu'à l'aller : .env et data/ restent intacts) puis
+    reconstruit et redémarre avec la MÊME attente de santé. Retourne le message de statut :
+    réussi, ou ÉCHOUÉ (intervention requise — main() crée alors `update-hold`)."""
+    try:
+        run(["rsync", "-a", "--delete", *_rsync_excludes(),
+             f"{backup}/", f"{APP_DIR}/"])
+        _up_with_wait(build=True)
+    except Exception as rollback_exc:
+        return ("échec, retour à l'arborescence précédente ÉCHOUÉ : mode sources,"
+                f" intervention requise — bloqué, supprimez {HOLD} pour débloquer"
+                f" ({rollback_exc})")
+    return "échec, retour à l'arborescence précédente réussi (mode sources)"
+
+
 def apply_sources(version: str) -> None:
+    """Mode sources : télécharger l'archive de la version, sauvegarder l'arborescence
+    actuelle (hors .env/data/.git), rsync, puis `up -d --build --wait --wait-timeout` — la
+    même attente de santé que le mode images, avec le même refus préalable si Compose ne
+    connaît pas `--wait`. Un service malade est un ÉCHEC : l'arborescence précédente est
+    restaurée et reconstruite avec la même attente ; si ce retour arrière échoue aussi,
+    `main()` crée `update-hold` (intervention requise, pas de relance en boucle)."""
     if shutil.which("rsync") is None:
         raise RuntimeError("rsync absent sur l'hôte")
     url = f"https://github.com/{REPO}/archive/refs/tags/{version}.tar.gz"
     if DRY:
-        log(f"dry-run : téléchargerait {url}, puis rsync + docker compose up -d --build")
+        log(f"dry-run : téléchargerait {url}, puis rsync + "
+            "docker compose up -d --build --wait")
         return
+    if not compose_supports_wait():
+        raise RuntimeError(
+            "docker compose ne connaît pas l'option --wait (Docker Compose trop ancien) : "
+            "mettez à jour Docker Compose (v2.1.1 ou plus récent — "
+            "https://docs.docker.com/compose/install/). Aucune action n'a été effectuée.")
     log(f"télécharge {url}")
     tmp = Path(tempfile.mkdtemp(prefix="cohors-update-"))
-    archive = tmp / "src.tar.gz"
-    urllib.request.urlretrieve(url, archive)
-    with tarfile.open(archive) as tar:
-        members = _safe_members(tar)   # validés AVANT extraction (audit 2026-12)
+    try:
+        archive = tmp / "src.tar.gz"
+        urllib.request.urlretrieve(url, archive)
+        with tarfile.open(archive) as tar:
+            members = _safe_members(tar)   # validés AVANT extraction (audit 2026-12)
+            try:
+                tar.extractall(tmp / "src", members=members, filter="data")
+            except TypeError:      # Python antérieur à 3.12 : pas de filtre natif
+                # Les membres sont validés ci-dessus (nom + type) : l'extraction sans filtre
+                # ne voit que des fichiers et dossiers réguliers, plus aucun chemin dangereux.
+                tar.extractall(tmp / "src", members=members)
+        roots = [p for p in (tmp / "src").iterdir() if p.is_dir()]
+        if not roots or not (roots[0] / "docker-compose.yml").exists():
+            raise RuntimeError("archive inattendue (docker-compose.yml absent)")
+        # Copie de l'arborescence actuelle AVANT toute écriture : c'est elle qui permet le
+        # retour arrière une fois que rsync a remplacé les fichiers.
+        backup = tmp / "backup"
+        backup.mkdir()
+        run(["rsync", "-a", *_rsync_excludes(), f"{APP_DIR}/", f"{backup}/"])
         try:
-            tar.extractall(tmp / "src", members=members, filter="data")
-        except TypeError:      # Python antérieur à 3.12 : pas de filtre natif
-            # Les membres sont validés ci-dessus (nom + type) : l'extraction sans filtre ne
-            # voit que des fichiers et dossiers réguliers, plus aucun chemin dangereux.
-            tar.extractall(tmp / "src", members=members)
-    roots = [p for p in (tmp / "src").iterdir() if p.is_dir()]
-    if not roots or not (roots[0] / "docker-compose.yml").exists():
-        raise RuntimeError("archive inattendue (docker-compose.yml absent)")
-    run(["rsync", "-a", "--delete",
-         "--exclude", ".env", "--exclude", "data/", "--exclude", ".git",
-         "--exclude", "__pycache__", "--exclude", "docker-compose.override.yml",
-         f"{roots[0]}/", f"{APP_DIR}/"])
-    run(["docker", "compose", "up", "-d", "--build"])
-    shutil.rmtree(tmp, ignore_errors=True)
+            run(["rsync", "-a", "--delete", *_rsync_excludes(),
+                 f"{roots[0]}/", f"{APP_DIR}/"])
+            _up_with_wait(build=True)
+        except Exception as exc:
+            _attach_failure_status(exc, _restore_source_tree(backup))
+            raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> int:
