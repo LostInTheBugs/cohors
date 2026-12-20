@@ -7,8 +7,8 @@ from pydantic import BaseModel
 from app.core.auth import _require_admin
 from app.core.config import VERSION
 from app.services.updates import (
-    UPD_CHANNELS, UPD_CHECK_VALUES, _UPD_REQUEST, _upd_request_write, _upd_run_check, _upd_set,
-    _upd_state,
+    UPD_CHANNELS, UPD_CHECK_VALUES, _UPD_REQUEST, _upd_auto_apply, _upd_channel, _upd_request_write,
+    _upd_run_check, _upd_set, _upd_state,
 )
 
 router = APIRouter()
@@ -27,7 +27,13 @@ def api_admin_updates(request: Request):
 
 @router.post("/api/admin/updates")
 def api_admin_updates_save(payload: UpdateSettings, request: Request):
-    """Réglages : cadence de vérification et application automatique."""
+    """Réglages : cadence de vérification, canal et application automatique.
+
+    Enregistrer un canal DIFFÉRENT du canal actuel relance aussitôt la même vérification que
+    « Vérifier maintenant » : l'admin voit la version de son nouveau canal sans attendre la
+    prochaine échéance. La demande d'application automatique suit comme après une vérification
+    normale. Réenregistrer le même canal ne consomme aucun appel à l'API GitHub.
+    """
     _require_admin(request)
     clean = {}
     for key, value in (payload.values or {}).items():
@@ -47,8 +53,11 @@ def api_admin_updates_save(payload: UpdateSettings, request: Request):
             if str(value) not in UPD_CHANNELS:
                 raise HTTPException(400, "Canal de mise à jour : stable ou beta attendu")
             clean[key] = str(value)
+    changed = clean.get("update_channel") not in (None, _upd_channel())
     if clean:
         _upd_set(clean)
+    if changed:
+        return {"ok": True, "state": _upd_auto_apply(_upd_run_check())}
     return {"ok": True, "state": _upd_state()}
 
 

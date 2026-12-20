@@ -2,6 +2,8 @@
 import json
 import os
 import sys
+
+import pytest
 import tempfile
 import time
 from pathlib import Path
@@ -32,6 +34,16 @@ SRC_DIR = Path(__file__).resolve().parent.parent
 
 def setup_module():
     M._init_db()
+
+
+@pytest.fixture(autouse=True)
+def _upd_no_github(monkeypatch):
+    """Aucun test ne touche l'API GitHub : les tests qui vérifient la lecture des releases
+    posent leur propre monkeypatch, appliqué après cette fixture et donc prioritaire."""
+    def _blocked():
+        raise RuntimeError("appel réseau interdit pendant les tests")
+    monkeypatch.setattr(UPD, "_upd_latest_release", _blocked)
+    monkeypatch.setattr(UPD, "_upd_list_releases", _blocked)
 
 
 def test_health_ok():
@@ -687,6 +699,54 @@ def test_upd_beta_channel_takes_prerelease_then_newer_stable(monkeypatch):
     c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}})
 
 
+def test_upd_channel_change_checks_now_and_same_channel_does_not(monkeypatch):
+    c = _admin_client("upd-chg@test.local", "10.99.41.5")
+    c.post("/api/admin/updates", json={"values": {"update_channel": "stable", "upd_check_h": "0",
+                                                  "upd_apply_auto": "0"}})
+    monkeypatch.setattr(UPD, "VERSION", "2026.12.005")
+    calls = []
+
+    def stable_rel():
+        calls.append("stable")
+        return {"version": "2026.12.006", "published_at": "2026-12-19T10:00:00Z",
+                "url": "https://github.com/LostInTheBugs/cohors/releases/tag/2026.12.006"}
+
+    def beta_list():
+        calls.append("beta")
+        return [{"version": "2026.12.005", "published_at": "", "url": "", "prerelease": False},
+                {"version": "2026.12.006-b4", "published_at": "2026-12-20T10:00:00Z",
+                 "url": "https://github.com/LostInTheBugs/cohors/releases/tag/2026.12.006-b4",
+                 "prerelease": True}]
+    monkeypatch.setattr(UPD, "_upd_latest_release", stable_rel)
+    monkeypatch.setattr(UPD, "_upd_list_releases", beta_list)
+    if UPD._UPD_REQUEST.exists():
+        UPD._UPD_REQUEST.unlink()
+    # même canal : aucune vérification (l'API GitHub n'est pas appelée)
+    c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}})
+    assert calls == []
+    # canal différent : la vérification part tout de suite, sans attendre la cadence
+    st = c.post("/api/admin/updates", json={"values": {"update_channel": "beta"}}).json()["state"]
+    rows = UPD._upd_rows()
+    assert calls == ["beta"]
+    assert rows["upd_latest"] == "2026.12.006-b4" and rows["upd_latest_channel"] == "beta"
+    assert st["latest"]["version"] == "2026.12.006-b4" and st["available"] is True
+    # réenregistrer le même canal ne rappelle pas GitHub
+    st = c.post("/api/admin/updates", json={"values": {"update_channel": "beta"}}).json()["state"]
+    assert calls == ["beta"] and st["available"] is True
+    # application automatique : la demande part comme après une vérification normale
+    with M._db_lock, M._db() as conn:
+        conn.execute("UPDATE sims SET status='done' WHERE status IN ('queued','running')")
+    c.post("/api/admin/updates", json={"values": {"upd_apply_auto": "1"}})
+    assert calls == ["beta"]                      # régler l'option ne vérifie pas
+    st = c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}}).json()["state"]
+    assert calls == ["beta", "stable"]
+    assert st["available"] is True and st["request"]["version"] == "2026.12.006"
+    assert json.loads(UPD._UPD_REQUEST.read_text(encoding="utf-8"))["version"] == "2026.12.006"
+    UPD._UPD_REQUEST.unlink()
+    c.post("/api/admin/updates", json={"values": {"update_channel": "beta", "upd_apply_auto": "0"}})
+    c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}})
+
+
 def test_upd_beta_to_stable_never_downgrades_and_auto_apply_follows_channel(monkeypatch):
     c = _admin_client("upd-back@test.local", "10.99.41.4")
     c.post("/api/admin/updates", json={"values": {"update_channel": "beta", "upd_check_h": "0",
@@ -697,14 +757,12 @@ def test_upd_beta_to_stable_never_downgrades_and_auto_apply_follows_channel(monk
         {"version": "2026.12.005", "published_at": "", "url": "", "prerelease": False}])
     st = c.post("/api/admin/updates/check").json()["state"]
     assert st["latest"]["version"] == "2026.12.006-b1" and st["available"] is False
-    # passage en stable : la cible bêta mémorisée est ignorée, /releases/latest = 2026.12.005
-    c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}})
+    # passage en stable : la vérification part tout de suite (nouveau comportement), la cible
+    # est la dernière stable publiée — la bêta mémorisée n'est jamais proposée (aucun retour arrière)
     monkeypatch.setattr(UPD, "_upd_latest_release",
                         lambda: {"version": "2026.12.005", "published_at": "", "url": ""})
-    st = c.get("/api/admin/updates").json()["state"]
-    assert st["latest"] is None and st["available"] is False
-    st = c.post("/api/admin/updates/check").json()["state"]
-    assert st["latest"]["version"] == "2026.12.005" and st["available"] is False   # aucun retour arrière
+    st = c.post("/api/admin/updates", json={"values": {"update_channel": "stable"}}).json()["state"]
+    assert st["latest"]["version"] == "2026.12.005" and st["available"] is False
     # la prochaine stable plus récente que la bêta installée est proposée
     monkeypatch.setattr(UPD, "_upd_latest_release",
                         lambda: {"version": "2026.12.006", "published_at": "", "url": ""})
