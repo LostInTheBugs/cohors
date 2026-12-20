@@ -296,6 +296,10 @@ def _init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN voice_nick TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sims_status ON sims(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sims_hash ON sims(input_hash)")
+        # Liste des simulations (GET /api/sims) : ORDER BY created DESC LIMIT 50. Sans index,
+        # SQLite parcourt toute la table puis trie dans un B-tree temporaire. Un index
+        # ascendant sert aussi pour ORDER BY ... DESC (SQLite le parcourt à l'envers).
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sims_created ON sims(created)")
         # migrations (idempotent)
         for table, col in (("sims", "user_email"), ("sims", "user_name"),
                            ("sims", "kind"), ("sims", "weights"), ("sims", "gear"),
@@ -511,6 +515,9 @@ def _init_db() -> None:
             )
             """
         )
+        # GET /api/me/notifs (nav.js, à chaque page) : compteur non lus + 20 dernières, par
+        # utilisateur. Sans index : parcours complet de la table + tri temporaire.
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_notifs_email_created ON notifs(email, created)")
         # v2026.10.028 — commandes d'artisanat (un joueur demande un objet à un artisan de la guilde).
         conn.execute(
             """
