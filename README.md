@@ -446,43 +446,35 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
     Switching from Beta back to Stable never downgrades: the instance waits for a stable newer
     than the version it runs. Automatic updates follow the selected channel. Beta builds are
     GitHub pre-releases whose images are tagged `:<version>` and `:beta`, never `:latest`.
-  - **Joining the beta from 2026.12.005 or older (first time)**: the channel selector, and an
-    updater that accepts `-bN` versions, only arrive with the beta itself — the `VERSION_RE` of
-    2026.12.005 accepts `-cN` but refuses `2026.12.006-b1` (`version refusée`). An instance still
-    on 2026.12.005 therefore cannot reach the beta from the panel: do the first step by hand,
-    once. Back up first (`.env` and the database — see the backup bullet above).
-
-    Image-based deployments:
-
-    ```sh
-    cp .env .env.bak
-    sed -i '/^COHORS_TAG=/d' .env && echo 'COHORS_TAG=2026.12.006-b1' >> .env
-    docker compose pull && docker compose up -d --wait
-    ```
-
-    Source-based deployments (`.env` is untracked and stays as it is across the checkout; the
-    backup is still taken first):
+  - **Joining the beta from 2026.12.005 or older (first time)**: a host updater already
+    installed cannot be changed from the app (by design — the app has no access to the host).
+    Instances still on 2026.12.005 run an updater that refuses `-bN` versions and does not
+    update itself. From 2026.12.006-b2 on, the updater replaces itself after every successful
+    update with the copy frozen on the tag that was just applied; that self-update is what
+    fixes this for good, but it cannot reach an updater that predates it. So run this ONE
+    command once, on the host, from any directory (it finds the updater folder through the
+    systemd unit):
 
     ```sh
-    cp .env .env.bak
-    git fetch --tags
-    git checkout 2026.12.006-b1
-    docker compose up -d --build --wait
+    d=$(systemctl show -p WorkingDirectory --value cohors-update.service); d=${d:-/opt/cohors}; cd "$d" && cp deploy/apply-update.py deploy/apply-update.py.bak && curl -fsSL -o deploy/apply-update.py.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b2/deploy/apply-update.py && python3 -m py_compile deploy/apply-update.py.new && mv deploy/apply-update.py.new deploy/apply-update.py
     ```
 
-    Then open **Settings → Administration → Updates** and pick **Beta** in the channel selector;
-    otherwise automatic updates keep following the Stable channel.
-  - **Going back to stable after a beta**: put the stable back — `COHORS_TAG=2026.12.005` in
-    `.env` for images (`sed -i 's/^COHORS_TAG=.*/COHORS_TAG=2026.12.005/' .env`), or
-    `git checkout 2026.12.005` for sources — and run the same `docker compose up -d --wait`
-    (`--build` for sources). The app starts, but 2026.12.005 does not understand the migrated
-    loot history: the beta rewrote each character's key from `name` to `realm|name`, and
-    2026.12.005 reads history by bare name, so the per-character loot history appears empty.
-    **Restore the database backup** of `DATA_DIR/wow.sqlite` taken before joining the beta, or
-    stay on the beta until the matching stable (2026.12.006) ships. Never downgrade without that
-    backup.
-- Each Cohors release pins a dated SimulationCraft build. The worker pre-pulls it on start; set SIMC_IMAGE to override it. Maintainers update the pin with `python3 tools/bump_simc.py` (`--dry-run` to preview).
-
+    It keeps the old script as `deploy/apply-update.py.bak`, downloads the updater frozen on
+    the `2026.12.006-b2` tag, checks that it compiles and only then replaces it (the `&&`
+    chain stops at the first failure, leaving the old script in place). Then open
+    **Settings → Administration → Updates**: if the host updater is too old for the beta
+    channel, a banner shows this same command; pick **Beta** in the channel selector and
+    click **Apply update**. Everything after that is done from the page — the updater keeps
+    itself up to date with each update, so this manual step happens at most once.
+  - **Going back to stable after a beta**: pick **Stable** in the same panel. Nothing moves
+    backwards: the instance waits for the next stable newer than the version it runs (the
+    `2026.12.006` stable for the `2026.12.006-b2` beta) and offers it when published.
+    Returning to an OLDER stable (2026.12.005) is not automatic: the beta migrated the
+    database (loot history keys now carry the realm), so it needs a backup restore —
+    **Settings → Administration → Backup & restore** with the database backup taken before
+    the beta — and the older version pinned back in `.env` (`COHORS_TAG=2026.12.005`, then
+    `docker compose up -d --wait`). An older stable starts on that migrated database but
+    does not read the migrated per-character loot history.
 ## Version
 
 Current version: `2026.12.005` (see [releases](https://github.com/LostInTheBugs/cohors/releases)).

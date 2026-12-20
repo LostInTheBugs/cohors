@@ -3748,3 +3748,210 @@ def test_csp_simc_report_is_sandboxed(tmp_path):
     assert r.status_code == 200
     csp = r.headers["content-security-policy"]
     assert csp.startswith("sandbox allow-scripts") and "allow-same-origin" not in csp
+
+
+# ---------------------------------------------------------------- auto-mise à jour de l'updater
+def _self_update_source(version, marker=""):
+    """Source de l'updater courant avec une marque UPDATER_VERSION = version (fichier valide)."""
+    import re as _re
+    src = (SRC_DIR / "deploy/apply-update.py").read_text(encoding="utf-8")
+    new = _re.sub(r'^UPDATER_VERSION\s*=\s*"[^"]+"', f'UPDATER_VERSION = "{version}"',
+                  src, count=1, flags=_re.M)
+    assert new != src, "UPDATER_VERSION introuvable dans deploy/apply-update.py"
+    return new + (f"\n# {marker}\n" if marker else "")
+
+
+def _self_update_fake_updater(monkeypatch, tmp_path, name, **kw):
+    mod, app, fake = _fake_updater(monkeypatch, tmp_path, name, **kw)
+    (app / "deploy").mkdir()
+    target = app / "deploy/apply-update.py"
+    old_text = (SRC_DIR / "deploy/apply-update.py").read_text(encoding="utf-8")
+    target.write_text(old_text, encoding="utf-8")
+    os.chmod(target, 0o755)
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    return mod, app, fake, target, old_text
+
+
+def test_updater_self_update_replaces_script_and_next_run_uses_it(tmp_path, monkeypatch):
+    import importlib.util as _ilu
+    from pathlib import Path as _P
+    mod, app, fake, target, old_text = _self_update_fake_updater(
+        monkeypatch, tmp_path, "selfupd-ok",
+        running={"app": "2099.01.001", "worker": "2099.01.001"})
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    new_text = _self_update_source("2099.04.005", "SELF-UPDATED")
+    calls = []
+
+    def fake_retrieve(url, filename=None, *a, **k):
+        calls.append(url)
+        _P(filename).write_text(new_text, encoding="utf-8")
+        return (filename, None)
+
+    monkeypatch.setattr(mod.urllib.request, "urlretrieve", fake_retrieve)
+    assert mod.main() == 0
+    assert calls == ["https://raw.githubusercontent.com/LostInTheBugs/cohors/2099.04.005/deploy/apply-update.py"]
+    assert target.read_text(encoding="utf-8") == new_text
+    bak = app / "deploy/apply-update.py.bak"
+    assert bak.exists() and bak.read_text(encoding="utf-8") == old_text
+    assert not (app / "deploy/apply-update.py.new").exists()
+    assert (target.stat().st_mode & 0o777) == 0o755, "les droits du script sont conservés"
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"] == "ok" and st["applied"] == "2099.04.005"
+    assert st["updater_self_update"].startswith("ok : updater 2099.04.005")
+    assert st["updater_version"] == mod.UPDATER_VERSION
+    # un NOUVEAU passage utilise la nouvelle version du script (marque publiée dans le statut)
+    spec = _ilu.spec_from_file_location("apply_update_selfupd_next", target)
+    nxt = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(nxt)
+    assert nxt.UPDATER_VERSION == "2099.04.005"
+    assert nxt.APP_DIR == app.resolve()
+    assert nxt.main() == 0
+    st2 = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st2["updater_version"] == "2099.04.005"
+
+
+def test_updater_self_update_rejects_broken_or_foreign_script_and_keeps_old(tmp_path, monkeypatch):
+    mod, app, fake, target, old_text = _self_update_fake_updater(
+        monkeypatch, tmp_path, "selfupd-bad",
+        running={"app": "2099.01.001", "worker": "2099.01.001"})
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    def broken_retrieve(url, filename=None, *a, **k):
+        with open(filename, "w", encoding="utf-8") as fh:
+            fh.write('UPDATER_VERSION = "2099.04.005"\ndef broken(:\n')
+        return (filename, None)
+
+    monkeypatch.setattr(mod.urllib.request, "urlretrieve", broken_retrieve)
+    assert mod.main() == 0, "un script téléchargé invalide ne fait PAS échouer la mise à jour"
+    assert target.read_text(encoding="utf-8") == old_text, "l'ancien script est gardé"
+    assert not (app / "deploy/apply-update.py.bak").exists()
+    assert not (app / "deploy/apply-update.py.new").exists()
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"] == "ok" and st["applied"] == "2099.04.005"
+    assert st["updater_self_update"].startswith("échec :")
+    assert "py_compile" in st["updater_self_update"]
+
+    # script valide mais marque POSTÉRIEURE au tag demandé (ne vient pas de ce tag) : refusé
+    mod.REQ.write_text(json.dumps({"version": "2099.04.006", "by": "test"}), encoding="utf-8")
+
+    def foreign_retrieve(url, filename=None, *a, **k):
+        with open(filename, "w", encoding="utf-8") as fh:
+            fh.write(_self_update_source("2099.04.007"))
+        return (filename, None)
+
+    monkeypatch.setattr(mod.urllib.request, "urlretrieve", foreign_retrieve)
+    assert mod.main() == 0
+    assert target.read_text(encoding="utf-8") == old_text
+    assert not (app / "deploy/apply-update.py.bak").exists()
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"] == "ok" and st["applied"] == "2099.04.006"
+    assert "incompatible" in st["updater_self_update"]
+
+
+def test_updater_self_update_not_attempted_after_failed_update(tmp_path, monkeypatch):
+    mod, app, fake, target, old_text = _self_update_fake_updater(
+        monkeypatch, tmp_path, "selfupd-fail",
+        running={"app": "2099.01.001", "worker": "2099.01.001"}, fail_pull=True)
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(mod.urllib.request, "urlretrieve", lambda *a, **k: calls.append(a))
+    assert mod.main() == 1
+    assert calls == [], "aucun téléchargement d'updater après un échec"
+    assert target.read_text(encoding="utf-8") == old_text
+    assert not (app / "deploy/apply-update.py.bak").exists()
+
+
+def test_updater_self_update_skipped_in_sources_mode(tmp_path, monkeypatch):
+    mod = _load_apply_update(monkeypatch, tmp_path, "selfupd-src")
+    app = tmp_path / "app-selfupd-src"
+    (app / "deploy").mkdir(parents=True)
+    (app / "docker-compose.yml").write_text("services:\n  app:\n    build: .\n", encoding="utf-8")
+    target = app / "deploy/apply-update.py"
+    old_text = (SRC_DIR / "deploy/apply-update.py").read_text(encoding="utf-8")
+    target.write_text(old_text, encoding="utf-8")
+    mod.APP_DIR = app
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(mod.urllib.request, "urlretrieve", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(mod, "apply_sources", lambda version: None)
+    assert mod.main() == 0
+    assert calls == [], "mode sources : le rsync a déjà remplacé le script, rien de plus"
+    assert target.read_text(encoding="utf-8") == old_text
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["updater_self_update"].startswith("non requis")
+
+
+def test_upd_state_detects_host_updater_too_old_and_page_shows_banner():
+    c = _admin_client("upd-old@test.local", "10.99.41.5")
+    # statut écrit par l'updater de 2026.12.005 : battement de cœur, AUCUNE updater_version
+    UPD._UPD_APPLIER.write_text(json.dumps({"seen_at": time.time(), "result": "attente"}),
+                                encoding="utf-8")
+    st = c.get("/api/admin/updates").json()["state"]
+    assert st["applier"]["installed"] is True
+    assert st["applier"]["updater_version"] == ""
+    assert st["updater_too_old"] is True
+    assert st["updater_min_version"] == "2026.12.006-b2"
+    # version publiée trop ancienne, ou b1 (accepte -bN mais pas d'auto-mise à jour)
+    for old in ("2026.12.005", "2026.12.006-b1"):
+        UPD._UPD_APPLIER.write_text(json.dumps(
+            {"seen_at": time.time(), "result": "attente", "updater_version": old}),
+            encoding="utf-8")
+        assert c.get("/api/admin/updates").json()["state"]["updater_too_old"] is True, old
+    # à jour (b2 ou plus récent) : pas de bandeau
+    for ok in ("2026.12.006-b2", "2026.12.006", "2026.12.007-b1"):
+        UPD._UPD_APPLIER.write_text(json.dumps(
+            {"seen_at": time.time(), "result": "attente", "updater_version": ok}),
+            encoding="utf-8")
+        st = c.get("/api/admin/updates").json()["state"]
+        assert st["updater_too_old"] is False, ok
+        assert st["applier"]["updater_version"] == ok
+    # updater non installé : pas de bandeau (le message « non installé » existe déjà)
+    UPD._UPD_APPLIER.unlink(missing_ok=True)
+    st = c.get("/api/admin/updates").json()["state"]
+    assert st["applier"]["installed"] is False and st["updater_too_old"] is False
+    # la page porte le bandeau, la commande figée sur le tag b2 et l'explication stable
+    html = (SRC_DIR / "app/static/settings.html").read_text(encoding="utf-8")
+    assert 'id="upd-updater-banner"' in html
+    assert "https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b2/deploy/apply-update.py" in html
+    assert "Updater de l'hôte trop ancien pour le canal bêta" in html
+    assert "2026.12.006 pour cette bêta" in html and 'id="upd-go-backup"' in html
+
+
+def test_readme_updater_command_replaces_script_with_checks(tmp_path):
+    import subprocess as _sp
+    readme = (SRC_DIR / "README.md").read_text(encoding="utf-8")
+    cmds = [l.strip() for l in readme.splitlines()
+            if l.strip().startswith("d=$(systemctl show -p WorkingDirectory")]
+    assert len(cmds) == 1, cmds
+    cmd = cmds[0]
+    assert "https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b2/deploy/apply-update.py" in cmd
+    install = tmp_path / "cohors"
+    (install / "deploy").mkdir(parents=True)
+    target = install / "deploy/apply-update.py"
+    old = "print('ancien')\n"
+    target.write_text(old, encoding="utf-8")
+    served = tmp_path / "served.py"
+    good = (SRC_DIR / "deploy/apply-update.py").read_text(encoding="utf-8")
+    served.write_text(good, encoding="utf-8")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "systemctl").write_text(f"#!/bin/sh\nprintf '%s\\n' '{install}'\n", encoding="utf-8")
+    (shim / "curl").write_text(
+        "#!/usr/bin/env python3\nimport shutil, sys\nargs = sys.argv[1:]\n"
+        "out = args[args.index('-o') + 1]\nshutil.copyfile(" + repr(str(served)) + ", out)\n",
+        encoding="utf-8")
+    for f in ("systemctl", "curl"):
+        (shim / f).chmod(0o755)
+    env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
+    res = _sp.run(["bash", "-c", cmd], capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert target.read_text(encoding="utf-8") == good
+    bak = install / "deploy/apply-update.py.bak"
+    assert bak.read_text(encoding="utf-8") == old
+    assert not (install / "deploy/apply-update.py.new").exists()
+    # script invalide : la chaîne && s'arrête, l'ancien script reste en place
+    target.write_text(old, encoding="utf-8")
+    served.write_text("def broken(:\n", encoding="utf-8")
+    res = _sp.run(["bash", "-c", cmd], capture_output=True, text=True, env=env)
+    assert res.returncode != 0
+    assert target.read_text(encoding="utf-8") == old

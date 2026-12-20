@@ -20,6 +20,12 @@ from app.services.jobs import _job_status_set
 UPD_REPO = "LostInTheBugs/cohors"
 UPD_CHECK_VALUES = (0, 6, 12, 24, 48, 168)          # heures entre deux vérifications (0 = jamais)
 UPD_CHANNELS = ("stable", "beta")
+# Première version de l'updater de l'hôte qui accepte les versions `-bN` ET se met à jour
+# elle-même (marque `updater_version` dans son statut, `UPDATER_VERSION` dans le script). En
+# dessous — ou sans version publiée (updater de 2026.12.005 et antérieurs) — le panneau
+# affiche la commande unique à exécuter sur le serveur : un script déjà installé ne peut pas
+# être changé à distance (c'est aussi une protection).
+UPDATER_MIN_VERSION = "2026.12.006-b2"
 UPD_DEFAULTS = {"upd_check_h": "24", "upd_apply_auto": "0", "update_channel": "stable"}
 _UPD_TAG_RE = re.compile(r"^(\d{4})\.(\d{2})\.(\d{3})(?:-([bc])(\d+))?$")
 _UPD_REQUEST = DATA_DIR / "update-request.json"
@@ -197,6 +203,8 @@ def _upd_state() -> dict:
     except (TypeError, ValueError):
         check_h = 24
     seen = float(app.get("seen_at") or 0)
+    updater_v = str(app.get("updater_version") or "")
+    updater_ok = bool(updater_v) and _upd_vtuple(updater_v) >= _upd_vtuple(UPDATER_MIN_VERSION)
     return {
         "current": VERSION,
         "latest": ({"version": latest_v,
@@ -208,8 +216,11 @@ def _upd_state() -> dict:
         "request": ({"version": str(req.get("version") or ""),
                      "requested_at": float(req.get("at") or 0),
                      "by": str(req.get("by") or "")} if req.get("version") else None),
+        "updater_too_old": seen > 0 and not updater_ok,
+        "updater_min_version": UPDATER_MIN_VERSION,
         "applier": {"installed": seen > 0,
                     "seen_at": seen,
+                    "updater_version": updater_v,
                     "applied": str(app.get("applied") or ""),
                     "applied_at": float(app.get("at") or 0),
                     "result": str(app.get("result") or ""),
