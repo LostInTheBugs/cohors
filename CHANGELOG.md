@@ -2,6 +2,51 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.006-b2 - 2026-12-20
+
+Beta pre-release. The stable 2026.12.006 will ship the same code once this beta has been
+validated in game.
+
+### Added
+
+- The host updater updates itself after every successful update: once the new version runs,
+  is healthy and verified, it fetches `deploy/apply-update.py` frozen on the tag it just
+  applied (HTTPS, same GitHub source as the image), checks that it compiles and carries a
+  compatible `UPDATER_VERSION` mark, then replaces itself atomically (old script kept as
+  `apply-update.py.bak`). For you: updater fixes (beta channel, health wait, rollback,
+  update-hold…) now reach image-based installations automatically with each update instead of
+  staying frozen at the version originally installed; source-based installations already got
+  them through the update's rsync.
+- Host updater version in the Updates panel: the updater writes `updater_version` in its
+  status, and when it is missing or older than 2026.12.006-b2 the panel shows a banner with
+  ONE command to run once on the server. For you: if your instance still runs the 2026.12.005
+  updater (it refuses `-bN` versions), run that command once, then pick Beta and Apply in
+  Settings → Administration → Updates — everything else, including the way back to Stable,
+  happens in the page. Nothing else is ever needed by hand.
+
+### Changed
+
+- Updates page: the channel selector now explains what Stable means after a beta — the
+  instance waits for the next stable (2026.12.006 for this beta) and never downgrades;
+  returning to an older stable is not automatic because the beta migrated the database, so a
+  backup restore is required (a link to Backup & restore sits right there). For you: no more
+  guessing what the radio button does before clicking it.
+- README: joining the beta is now the one-time host updater command, then Beta + Apply in the
+  page; going back to Stable is described the same way.
+
+### Notes
+
+- Updater self-update trust model: the script is fetched over HTTPS from GitHub at the tag of
+  the version that was just verified as running and healthy — same source and same trust as
+  the image that was just pulled. It is checked (compiles, version mark compatible with the
+  tag) before an atomic replace that keeps the previous script as `.bak`. This does not
+  protect against a compromised GitHub account or tag (which would also compromise the
+  image); it protects against a truncated/corrupted download or a script that does not match
+  the tag.
+- `cohors-update.service` and `cohors-update.timer` are unchanged: nothing in them needed to
+  change, and rewriting them from the updater would require root and a systemd daemon-reload —
+  the updater runs unprivileged.
+
 ## 2026.12.006-b1 - 2026-12-20
 
 Beta pre-release: everything shipped since 2026.12.005. The stable 2026.12.006 will carry
