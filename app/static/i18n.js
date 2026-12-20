@@ -1445,8 +1445,39 @@
   "D'où viennent ces résultats": "Where these results come from",
   "à vérifier": "to check",
   "🔎 « D'où viennent ces résultats » (sous chaque résultat) : l'export utilisé et sa date, le mode, la méthode (moteur SimulationCraft et réglages, ou priorité des stats pour les soins, ou guide BIS), la date de l'instantané BIS et des niveaux maximum, la saison. Le bloc s'ouvre tout seul et passe en orange quand une donnée date : export de plus de 7 jours, liste BIS de plus de 45 jours, niveaux maximum relevés il y a plus de 30 jours (ils sont relus automatiquement, 40 au plus par calcul). Ne compare deux résultats que s'ils ont le même mode, le même contenu et le même build.": "🔎 « Where these results come from » (under each result): the export used and its date, the mode, the method (SimulationCraft engine and settings, stat priority for healers, or BiS guide), the date of the BiS snapshot and of the maximum levels, the season. The block opens by itself and turns orange when data is old: export older than 7 days, BiS list older than 45 days, maximum levels fetched more than 30 days ago (they are re-read automatically, at most 40 per calculation). Only compare two results with the same mode, content and build.",
-  "⚠️ Les clés API, le token Discord et le mot de passe SMTP sont chiffrés avec la clé de cette instance (secret.key ou COHORS_SECRET_KEY). Pour restaurer sur une autre instance, recopie cette clé ou ressaisis-les.": "⚠️ API keys, Discord token and SMTP password are encrypted with this instance's key (secret.key or COHORS_SECRET_KEY). To restore on another instance, copy this key or re-enter them."
+  "⚠️ Les clés API, le token Discord et le mot de passe SMTP sont chiffrés avec la clé de cette instance (secret.key ou COHORS_SECRET_KEY). Pour restaurer sur une autre instance, recopie cette clé ou ressaisis-les.": "⚠️ API keys, Discord token and SMTP password are encrypted with this instance's key (secret.key or COHORS_SECRET_KEY). To restore on another instance, copy this key or re-enter them.",
+  "🌙 Ce soir / À faire": "🌙 Tonight / To do",
+  "Prochain raid": "Next raid"
 };
+  // Tableau de bord « Ce soir / À faire » (GET /api/me/today) : une entrée par text_key / label_key,
+  // en FR et en EN. Format strict (une ligne par clé, guillemets doubles) : tests/test_today.py lit ce
+  // fichier pour vérifier que chaque clé produite par l'API existe dans les deux langues.
+  const TODAY = {
+    "link_char": { "fr": "Lie tes personnages à ton compte pour savoir en un coup d'œil si tu es prêt pour le prochain raid.", "en": "Link your characters to your account to see at a glance whether you are ready for the next raid." },
+    "not_signed": { "fr": "Tu n'as pas encore répondu au prochain raid : {title}.", "en": "You have not answered for the next raid yet: {title}." },
+    "not_ready": { "fr": "{name} — {ench} enchantement(s) manquant(s), {sock} châsses vide(s).", "en": "{name} — {ench} missing enchant(s), {sock} empty socket(s)." },
+    "not_ready_ench": { "fr": "{name} — {ench} enchantement(s) manquant(s).", "en": "{name} — {ench} missing enchant(s)." },
+    "not_ready_sock": { "fr": "{name} — {sock} châsses vide(s).", "en": "{name} — {sock} empty socket(s)." },
+    "not_ready_more": { "fr": "+{count} autre(s) personnage(s) à préparer.", "en": "+{count} more character(s) to prepare." },
+    "sim_stale": { "fr": "Ton profil SimC date de {days} jours — relance une simulation pour des conseils à jour.", "en": "Your SimC profile is {days} days old — run a simulation for up-to-date advice." },
+    "sim_never": { "fr": "Aucun profil SimC enregistré — lance une simulation pour savoir où tu en es.", "en": "No saved SimC profile yet — run a simulation to see where you stand." },
+    "craftable": { "fr": "{crafter} (artisan de la guilde) sait fabriquer : {item}.", "en": "{crafter} (guild crafter) can make: {item}." },
+    "all_ready": { "fr": "Tout est prêt ✓", "en": "Everything is ready ✓" },
+    "no_raid": { "fr": "Aucun raid prévu", "en": "No raid planned" },
+    "cta_signup": { "fr": "Je suis dispo", "en": "I'm available" },
+    "cta_readiness": { "fr": "Bilan des joueurs", "en": "Player readiness" },
+    "cta_simulator": { "fr": "Ouvrir le simulateur", "en": "Open the simulator" },
+    "cta_craft": { "fr": "Commander", "en": "Order" },
+    "cta_link": { "fr": "Mes persos", "en": "My characters" },
+    "cta_raid": { "fr": "Voir le calendrier", "en": "Open the calendar" },
+    "raid_tonight": { "fr": "Ce soir", "en": "Tonight" },
+    "raid_tomorrow": { "fr": "Demain", "en": "Tomorrow" },
+    "raid_in_days": { "fr": "Dans {days} jours", "en": "In {days} days" },
+    "status_yes": { "fr": "Inscrit ✓", "en": "Signed up ✓" },
+    "status_no": { "fr": "Absent", "en": "Absent" },
+    "status_maybe": { "fr": "Peut-être", "en": "Maybe" },
+    "status_none": { "fr": "Sans réponse", "en": "No answer yet" }
+  };
   const ATTRS = ["placeholder", "title", "aria-label"];
 
   const RULES = [
@@ -1837,6 +1868,18 @@
     return String(nav).toLowerCase().startsWith("en") ? "en" : "fr";
   }
   const LANG = resolveLang();
+  // Accès direct aux libellés du tableau de bord « Ce soir » (page dashboard.html) : la page choisit
+  // la langue avec LANG et remplace les {param} — indépendant du parcours DOM de traduction.
+  window.CohorsI18n = {
+    lang: LANG,
+    today: function (key, params) {
+      const e = Object.prototype.hasOwnProperty.call(TODAY, key) ? TODAY[key] : null;
+      if (!e) return "";
+      let out = (LANG === "en" ? e.en : e.fr) || e.fr;
+      if (params) for (const k of Object.keys(params)) out = out.split("{" + k + "}").join(String(params[k]));
+      return out;
+    },
+  };
   if (LANG !== "en") return;
 
   document.documentElement.lang = "en";

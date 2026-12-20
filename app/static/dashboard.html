@@ -63,6 +63,27 @@
   .wcstep .bd b { color:var(--fg); }
   .wcstep.done .bd b { color:var(--ok); }
   .wcstep .act { margin-top:3px; font-size:13.5px; }
+  /* tableau de bord « Ce soir / À faire » (GET /api/me/today) */
+  #todaycard .raidbox { display:flex; flex-wrap:wrap; gap:4px 14px; align-items:baseline; margin-bottom:8px; }
+  #todaycard .raidbox .rt { font-weight:700; font-size:15.5px; }
+  #todaycard .raidbox .rcd { color:var(--acc2); font-weight:700; }
+  #todaycard .tline { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;
+                      padding:8px 0; border-top:1px solid var(--line); }
+  #todaycard .tline:first-of-type { border-top:0; }
+  #todaycard .tmsg { flex:1; min-width:180px; font-size:14px; }
+  #todaycard .sev { display:inline-block; width:9px; height:9px; border-radius:99px; margin-right:8px; flex:0 0 auto; }
+  #todaycard .sev.urgent { background:var(--err); }
+  #todaycard .sev.warn { background:var(--warn); }
+  #todaycard .sev.info { background:var(--mut); }
+  #todaycard .tcta { display:inline-flex; align-items:center; justify-content:center; min-height:40px; padding:8px 16px;
+                     border-radius:10px; font-weight:600; font-size:14px; text-decoration:none; cursor:pointer;
+                     border:1px solid var(--line); background:var(--card2); color:var(--fg); }
+  #todaycard .tcta.urgent { background:var(--acc); border-color:transparent; color:#fff; }
+  #todaycard .tcta:disabled { opacity:.6; cursor:default; }
+  @media (max-width:520px) {
+    #todaycard .tline { flex-direction:column; align-items:stretch; }
+    #todaycard .tcta { width:100%; }
+  }
 </style>
 <link rel="stylesheet" href="/static/theme.css?v=2026.12.006-b2">
 </head>
@@ -83,6 +104,11 @@
     </div>
   </header>
   <nav class="tabs" id="navmain"></nav>
+
+  <div class="card" id="todaycard">
+    <h2>🌙 Ce soir / À faire</h2>
+    <div id="todaybody"><div class="empty">Chargement…</div></div>
+  </div>
 
   <div class="grid">
     <div class="card hidden" id="welcomecard" style="border-color:var(--acc2);grid-column:1/-1">
@@ -185,12 +211,92 @@ const CLASS_FR = { DeathKnight: "Chevalier de la mort", DemonHunter: "Chasseur d
 const parseColor = (p) => p == null ? "var(--mut)" : p >= 100 ? "#e5cc80" : p >= 95 ? "#ff8000" : p >= 75 ? "#a335ee" : p >= 50 ? "#0070dd" : p >= 25 ? "#1eff00" : "#6b6b6b";
 
 
+// ---- 🌙 Ce soir / À faire (/api/me/today) : textes via i18n.js (CohorsI18n.today), DOM par textContent
+const todayT = (key, params) => (window.CohorsI18n ? CohorsI18n.today(key, params) : "");
+const fmtTodayDate = (ts) => {
+  const d = new Date(ts * 1000);
+  return d.toLocaleDateString("fr-FR", { weekday: "short", day: "2-digit", month: "2-digit" }) +
+    " · " + d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+};
+const raidCountdown = (starts) => {
+  const now = new Date(), d = new Date(starts * 1000);
+  const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const day1 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((day1 - day0) / 86400000);
+  if (days <= 0) return todayT("raid_tonight");
+  if (days === 1) return todayT("raid_tomorrow");
+  return todayT("raid_in_days", { days });
+};
+function renderToday(d) {
+  const box = $("#todaybody");
+  box.textContent = "";
+  if (d.next_raid) {
+    const r = d.next_raid;
+    const rb = document.createElement("div"); rb.className = "raidbox";
+    const lbl = document.createElement("span"); lbl.className = "meta"; lbl.textContent = "Prochain raid";
+    const t = document.createElement("span"); t.className = "rt"; t.textContent = r.title || "Raid";
+    const when = document.createElement("span"); when.className = "meta"; when.textContent = fmtTodayDate(r.starts);
+    const cd = document.createElement("span"); cd.className = "rcd"; cd.textContent = raidCountdown(r.starts);
+    const st = document.createElement("span"); st.className = "meta";
+    st.textContent = todayT("status_" + (r.my_status || "none"));
+    rb.append(lbl, t, when, cd, st);
+    box.appendChild(rb);
+  }
+  for (const a of (d.actions || [])) {
+    const row = document.createElement("div"); row.className = "tline";
+    const sev = document.createElement("span"); sev.className = "sev " + (a.severity || "info");
+    const msg = document.createElement("span"); msg.className = "tmsg";
+    msg.textContent = todayT(a.text_key, a.params);
+    row.append(sev, msg);
+    if (a.cta) {
+      if (a.kind === "not_signed" && d.next_raid) {
+        const btn = document.createElement("button");
+        btn.type = "button"; btn.className = "tcta urgent";
+        btn.textContent = todayT(a.cta.label_key);
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const r = await fetch(`/api/raids/${d.next_raid.id}/signup`, {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ status: "yes" }),
+            });
+            if (!r.ok) throw new Error("signup");
+            todayPoll.now();
+          } catch (e) { btn.disabled = false; }
+        });
+        row.appendChild(btn);
+      } else {
+        const ael = document.createElement("a");
+        ael.className = "tcta" + (a.severity === "urgent" ? " urgent" : "");
+        ael.href = a.cta.href; ael.textContent = todayT(a.cta.label_key);
+        row.appendChild(ael);
+      }
+    }
+    box.appendChild(row);
+  }
+}
+async function loadToday() {
+  try {
+    const d = await jget("/api/me/today");
+    renderToday(d);
+    return true;
+  } catch (e) {
+    const box = $("#todaybody"); box.textContent = "";
+    const el = document.createElement("div"); el.className = "empty";
+    el.textContent = e.message || "Erreur";
+    box.appendChild(el);
+    return false;
+  }
+}
+const todayPoll = Polling.create({ run: loadToday, interval: 120000 });
+
 // ---- données
 (async () => {
   try {
     const me = await jget("/api/me");
     $("#who").textContent = me.name || me.email;
   } catch (e) { if (e && (e.status === 401 || /connexion requise|non connect/i.test(String((e && e.message) || "")))) { location.href = "/login"; } return; }
+  todayPoll.start();
   try { const h = await jget("/api/health"); $("#ver").textContent = "v" + h.version; } catch (e) {}
 
   // première configuration — carte réservée aux administrateurs
