@@ -171,6 +171,7 @@
 <script src="/static/i18n.js?v=2026.12.005"></script>
 <script src="/static/esc.js?v=2026.12.005"></script>
 <script src="/static/common.js?v=2026.12.005"></script>
+<script src="/static/polling.js?v=2026.12.005"></script>
 <script>
 const ago = (ts) => { if (!ts) return ""; const s = Math.max(0, Date.now()/1000 - ts);
   if (s < 60) return "à l'instant"; if (s < 3600) return `il y a ${Math.floor(s/60)} min`;
@@ -312,7 +313,7 @@ async function addWish(id, btn, prio) {
 }
 
 let pollTimer = null;
-function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+function stopPoll() { if (pollTimer) { pollTimer.stop(); pollTimer = null; } }
 
 async function loadSim(id, quiet) {
   const d = await jfetch("GET", `/api/sims/${encodeURIComponent(id)}`);
@@ -339,12 +340,15 @@ $("#go").addEventListener("click", async () => {
       setStatus(`${(d.warnings && d.warnings.length) ? d.warnings.map(esc).join("<br>") + "<br>" : ""}⚡ Résultat en cache — affiché ci-dessous.`, "msg-ok");
     } else {
       setStatus(`<span class="spin">⏳</span> Simulation en cours (${$("#iter").selectedOptions[0].text.split("—")[0].trim()}) — ça peut prendre 1 à 2 minutes selon le nombre de pièces…`);
-      pollTimer = setInterval(async () => {
-        try {
+      pollTimer = Polling.create({
+        interval: 2500,
+        run: async () => {
           const done = await loadSim(d.id, true);
           if (done) { stopPoll(); setStatus("Terminé ✅", "msg-ok"); }
-        } catch (e) { /* on retente */ }
-      }, 2500);
+          return true;
+        },
+      });
+      pollTimer.start();
     }
   } catch (e) { setStatus(e.message, "msg-err"); }
   $("#go").disabled = false;

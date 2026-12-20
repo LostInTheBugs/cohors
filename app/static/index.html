@@ -217,6 +217,7 @@
 <script src="/static/i18n.js?v=2026.12.005"></script>
 <script src="/static/esc.js?v=2026.12.005"></script>
 <script src="/static/common.js?v=2026.12.005"></script>
+<script src="/static/polling.js?v=2026.12.005"></script>
 <script>
 const ago = (ts) => { if (!ts) return ""; const s = Math.max(0, Date.now()/1000 - ts);
   if (s < 60) return "à l'instant"; if (s < 3600) return `il y a ${Math.floor(s/60)} min`;
@@ -272,15 +273,28 @@ function render(sims) {
   }).join("");
 }
 
+let simsMode = "idle";   // active = une sim tourne, recent = activité < 10 min, idle sinon
+
 async function load() {
   try {
     const r = await fetch("/api/sims");
-    if (r.status === 401) { location.href = "/login"; return; }
+    if (r.status === 401) { location.href = "/login"; return true; }
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     render(d.sims); $("#ver").textContent = "v" + d.version;
-  } catch (e) { /* réseau : on retente au tick suivant */ }
+    const now = Date.now() / 1000;
+    const sims = d.sims || [];
+    if (sims.some(s => s.status === "queued" || s.status === "running")) simsMode = "active";
+    else if (sims.some(s => (now - (s.created || 0)) < 600)) simsMode = "recent";
+    else simsMode = "idle";
+    return true;
+  } catch (e) { return false; }   // réseau : le poller retente avec backoff
 }
-setInterval(load, 5000); load();
+// 3 s si une simulation tourne, 5 s après une activité récente, 30 s sans activité.
+Polling.create({
+  run: load,
+  interval: () => simsMode === "active" ? 3000 : simsMode === "recent" ? 5000 : 30000,
+}).start();
 
 (async () => {
   try {
@@ -451,7 +465,7 @@ function renderGroupResult(id, s) {
     <p class="note"><a class="hlink" href="/reports/${id}/report.html" target="_blank">📄 Rapport complet</a> · ${rows.length} personnages simulés ensemble (buffs de raid inclus).</p>`;
 }
 
-let gPoll = null;
+let gPoll = null, gStatus = "queued";
 
 $("#ggo").addEventListener("click", async () => {
   const ids = Array.from(document.querySelectorAll("#gprofiles input:checked")).map(c => parseInt(c.value, 10));
@@ -462,23 +476,28 @@ $("#ggo").addEventListener("click", async () => {
     const d = await jfetch("POST", "/api/group/sim", { ids, iterations: parseInt($("#giter").value, 10) });
     gsetMsg("⏳ Sim de groupe envoyée — en file d'attente…", "msg-ok");
     if ((d.warnings || []).length) $("#gresult").innerHTML = d.warnings.map(w => `<div class="empty">⚠️ ${esc(w)}</div>`).join("");
-    if (gPoll) clearInterval(gPoll);
-    gPoll = setInterval(async () => {
-      try {
+    if (gPoll) gPoll.stop();
+    gPoll = Polling.create({
+      interval: () => gStatus === "running" ? 4000 : 2500,
+      run: async () => {
         const st = await jfetch("GET", `/api/sims/${d.id}`);
+        gStatus = st.status;
         if (st.status === "queued") gsetMsg("⏳ En file d'attente…", "msg-ok");
         else if (st.status === "running") gsetMsg("⚙️ Simulation en cours…", "msg-ok");
         else if (st.status === "done") {
-          clearInterval(gPoll); gPoll = null; $("#ggo").disabled = false;
+          gPoll.stop(); gPoll = null; $("#ggo").disabled = false;
           gsetMsg("✅ Terminé !", "msg-ok");
           renderGroupResult(d.id, st);
           load();
         } else if (st.status === "failed") {
-          clearInterval(gPoll); gPoll = null; $("#ggo").disabled = false;
+          gPoll.stop(); gPoll = null; $("#ggo").disabled = false;
           gsetMsg("Échec : " + (st.error || "erreur inconnue"), "msg-err");
         }
-      } catch (e) { clearInterval(gPoll); gPoll = null; $("#ggo").disabled = false; gsetMsg(e.message, "msg-err"); }
-    }, 2500);
+        return true;
+      },
+      onError: (e) => { gPoll.stop(); gPoll = null; $("#ggo").disabled = false; gsetMsg(e.message, "msg-err"); },
+    });
+    gPoll.start();
   } catch (e) { $("#ggo").disabled = false; gsetMsg(e.message, "msg-err"); }
 });
 </script>

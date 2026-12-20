@@ -156,6 +156,7 @@
 <script src="/static/i18n.js?v=2026.12.005"></script>
 <script src="/static/esc.js?v=2026.12.005"></script>
 <script src="/static/common.js?v=2026.12.005"></script>
+<script src="/static/polling.js?v=2026.12.005"></script>
 <script>
 const jpost = async (m, u, b) => { const r = await fetch(u, { method: m, headers: { "Content-Type": "application/json" },
     body: b === undefined ? undefined : JSON.stringify(b) });
@@ -368,14 +369,19 @@ function renderNeeds() {
 }
 
 function scheduleSyncPoll() {
-  clearInterval(window._syncT);
-  window._syncT = setInterval(async () => {
-    await load();
-    if (((DATA || {}).game_sync || {}).state !== "running") {
-      clearInterval(window._syncT);
-      window._syncT = null;
-    }
-  }, 4000);
+  if (window._syncT) window._syncT.stop();
+  window._syncT = Polling.create({
+    interval: 4000,
+    run: async () => {
+      await load();
+      if (((DATA || {}).game_sync || {}).state !== "running") {
+        window._syncT.stop();
+        window._syncT = null;
+      }
+      return true;
+    },
+  });
+  window._syncT.start();
 }
 
 function renderRecipes() {

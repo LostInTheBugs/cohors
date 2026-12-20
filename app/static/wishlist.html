@@ -135,6 +135,7 @@
 <script src="/static/i18n.js?v=2026.12.005"></script>
 <script src="/static/esc.js?v=2026.12.005"></script>
 <script src="/static/common.js?v=2026.12.005"></script>
+<script src="/static/polling.js?v=2026.12.005"></script>
 <script>
 const jget = async (u) => { const r = await fetch(u);
   const j = await r.json().catch(() => ({}));
@@ -283,7 +284,7 @@ $("#addbtn").addEventListener("click", addRef);
 $("#addref").addEventListener("keydown", (e) => { if (e.key === "Enter") addRef(); });
 
 // --- simulation
-function stopPoll() { if (POLL) { clearInterval(POLL); POLL = null; } }
+function stopPoll() { if (POLL) { POLL.stop(); POLL = null; } }
 
 function simTable(d) {
   const rows = [];
@@ -330,9 +331,10 @@ async function launch() {
       simTable(full); $("#simstatus").textContent = "Résultat en cache ✓"; $("#run").disabled = false; return;
     }
     let n = 0;
-    POLL = setInterval(async () => {
-      n++;
-      try {
+    POLL = Polling.create({
+      interval: 2000,
+      run: async () => {
+        n++;
         const full = await jget("/api/sims/" + encodeURIComponent(d.id));
         if (full.status === "done" && full.gear) {
           stopPoll(); simTable(full);
@@ -343,8 +345,11 @@ async function launch() {
           $("#simres").innerHTML = `<div class="err">Échec de la simulation — vérifie que ton profil /simc est complet.</div>`;
           $("#run").disabled = false;
         } else if (n > 90) { stopPoll(); $("#simstatus").textContent = ""; $("#run").disabled = false; }
-      } catch (e) { stopPoll(); $("#simstatus").textContent = ""; $("#run").disabled = false; }
-    }, 2000);
+        return true;
+      },
+      onError: () => { stopPoll(); $("#simstatus").textContent = ""; $("#run").disabled = false; },
+    });
+    POLL.start();
   } catch (e) {
     $("#simstatus").textContent = "";
     $("#simres").innerHTML = `<div class="err">${esc(e.message)}</div>`;
