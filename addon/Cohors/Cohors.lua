@@ -1329,7 +1329,7 @@ end
 
 function Cohors_Recipes()
     if engine then
-        msg("collecte du calendrier en cours.")
+        msg("collecte du calendrier en cours — attends la fin (ou /cohors reset) avant l'export des recettes.")
         return
     end
     if recEngine then
