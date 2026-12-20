@@ -73,7 +73,8 @@ CI runs it on every push and pull request.
   Add both FR and EN for any new user-visible string.
 - **Versioning** is CalVer `YEAR.MONTH.BUILD` (`2026.09.141` = September 2026, build 141),
   stored in `VERSION`, with an entry in `CHANGELOG.md` for every release. Release tags use
-  the same number, corrections add `-cN` (e.g. `2026.09.141-c1`).
+  the same number, corrections add `-cN` (e.g. `2026.09.141-c1`), pre-releases add `-bN`
+  (e.g. `2026.12.006-b1`).
 - Bump `?v=` cache-busters in the HTML pages + the service-worker cache name when changing
   `app/static/` assets.
 
@@ -85,6 +86,25 @@ CI runs it on every push and pull request.
   and update the pinned SimulationCraft engine tag.
 - Note behavior changes in `CHANGELOG.md` (an "Unreleased" section is fine).
 - Screenshots help a lot for UI changes.
+
+## Release procedure (maintainers)
+
+Stable releases are tagged on `main` and published as full releases. A beta release uses the
+same CalVer number with a `-bN` suffix (`-b1`, `-b2`, …):
+
+1. Bump the version (`VERSION`, `app/VERSION`, `?v=` in `app/static/*.html`, the service-worker
+   cache name, the add-on version) and add a `## <version> - <date>` entry to `CHANGELOG.md`.
+   For a **beta**, do NOT bump `README.md`: its install commands stay pinned to the latest
+   stable (`tests/test_repo.py` enforces it).
+2. Tag and push: `git tag 2026.12.006-b1 <merge-commit-sha> && git push origin 2026.12.006-b1`.
+   The Release workflow marks it `prerelease: true`; the Image workflow publishes
+   `:<version>` and `:beta` — never `:latest`.
+3. Validate in game. The test instance follows the beta channel
+   (Settings → Administration → Updates → **Beta**); instances left on **Stable** never see
+   the beta.
+4. Once validated, publish the stable `2026.12.006` **on the same commit** (same code): set
+   `VERSION` — and now `README.md` — to the stable number, add/move the `## 2026.12.006 - <date>`
+   CHANGELOG heading, tag and push. Only then do `/releases/latest` and `:latest` move.
 
 ## Security
 

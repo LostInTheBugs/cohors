@@ -393,7 +393,7 @@
         <p class="sub" style="margin:4px 0 14px">Le site compare sa version à la dernière publiée du dépôt. Il ne peut pas redémarrer ses propres conteneurs : « Appliquer » dépose une demande, qu'un service de l'hôte exécute ensuite en quelques minutes (installation : voir le README, section Updates).</p>
 
         <div style="border:1px solid var(--line); background:var(--card2); border-radius:11px; padding:12px 14px; margin-bottom:12px;">
-          <div class="row" style="justify-content:space-between"><b>Version installée</b>&nbsp;<span id="upd-cur">…</span><span class="badge" id="upd-badge">…</span></div>
+          <div class="row" style="justify-content:space-between"><b>Version installée</b>&nbsp;<span id="upd-cur">…</span><span class="badge hidden" id="upd-cur-beta">bêta</span><span class="badge" id="upd-cur-channel">…</span><span class="badge" id="upd-badge">…</span></div>
           <p class="note" style="margin:8px 0 0" id="upd-line">…</p>
           <div class="row" style="margin-top:10px; flex-wrap:wrap">
             <button class="small ghost" id="upd-check">🔎 Vérifier maintenant</button>
@@ -416,6 +416,12 @@
 
         <div style="border:1px solid var(--line); background:var(--card2); border-radius:11px; padding:12px 14px;">
           <b>Vérifications automatiques</b>
+          <div style="margin-top:8px">
+            <label class="chk"><input type="radio" name="upd-channel" value="stable"> Stable (production)</label>
+            <p class="note" style="margin:2px 0 8px 24px">Reçoit uniquement les versions stables publiées : une bêta n'est jamais proposée.</p>
+            <label class="chk"><input type="radio" name="upd-channel" value="beta"> Bêta</label>
+            <p class="note" style="margin:2px 0 0 24px">Reçoit aussi les pré-releases (« -bN »). Revenir en stable ne provoque jamais de retour arrière : la prochaine stable plus récente sera proposée le moment venu.</p>
+          </div>
           <div class="row" style="margin-top:8px; flex-wrap:wrap">
             <label class="fld">Intervalle de vérification <select id="upd-check_h">
               <option value="0">— aucune —</option>
@@ -973,6 +979,14 @@ $("#mail-test").addEventListener("click", async () => {
 function updRender(st) {
   const ap = st.applier || {};
   $("#upd-cur").textContent = "v" + st.current;
+  const curIsBeta = /-b\d+$/.test(String(st.current || ""));
+  const curBeta = $("#upd-cur-beta");
+  if (curBeta) curBeta.classList.toggle("hidden", !curIsBeta);
+  const curChan = $("#upd-cur-channel");
+  if (curChan) curChan.textContent = st.settings && st.settings.update_channel === "beta" ? "canal bêta" : "canal stable";
+  for (const radio of document.querySelectorAll('input[name="upd-channel"]')) {
+    radio.checked = !!st.settings && radio.value === st.settings.update_channel;
+  }
   const badge = $("#upd-badge");
   if (st.available) { badge.textContent = "mise à jour disponible"; badge.className = "badge b-off"; }
   else if (st.latest) { badge.textContent = "à jour ✓"; badge.className = "badge b-used"; }
@@ -1053,9 +1067,11 @@ $("#upd-cancel").addEventListener("click", async () => {
 $("#upd-save").addEventListener("click", async () => {
   const msg = $("#upd-savemsg");
   try {
+    const chanSel = document.querySelector('input[name="upd-channel"]:checked');
     const r = await api("POST", "/api/admin/updates", { values: {
       upd_check_h: $("#upd-check_h").value,
-      upd_apply_auto: $("#upd-apply_auto").checked ? "1" : "0" } });
+      upd_apply_auto: $("#upd-apply_auto").checked ? "1" : "0",
+      update_channel: chanSel ? chanSel.value : "stable" } });
     updRender(r.state);
     msg.textContent = "✅ Enregistré.";
     toast("Réglages enregistrés ✓");

@@ -3,6 +3,7 @@ request file the host-side applier picks up (the app never restarts its own cont
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -18,7 +19,9 @@ from app.services.jobs import _job_status_set
 # l'applique. L'app affiche le battement de cœur et le dernier résultat de cet applicateur.
 UPD_REPO = "LostInTheBugs/cohors"
 UPD_CHECK_VALUES = (0, 6, 12, 24, 48, 168)          # heures entre deux vérifications (0 = jamais)
-UPD_DEFAULTS = {"upd_check_h": "24", "upd_apply_auto": "0"}
+UPD_CHANNELS = ("stable", "beta")
+UPD_DEFAULTS = {"upd_check_h": "24", "upd_apply_auto": "0", "update_channel": "stable"}
+_UPD_TAG_RE = re.compile(r"^(\d{4})\.(\d{2})\.(\d{3})(?:-([bc])(\d+))?$")
 _UPD_REQUEST = DATA_DIR / "update-request.json"
 _UPD_APPLIER = DATA_DIR / "update-applier.json"
 _UPD_HOLD = DATA_DIR / "update-hold"
@@ -42,21 +45,34 @@ def _upd_set(updates: dict) -> None:
 
 
 def _upd_vtuple(version: str) -> tuple:
-    """« 2026.09.150-c3 » → ((2026, 9, 150), 3) — comparer des versions du dépôt entre elles."""
-    base, _, corr = str(version or "").strip().partition("-c")
+    """Clé de comparaison UNIQUE des versions du dépôt.
+
+    Ordre : 2026.12.005 < 2026.12.006-b1 < 2026.12.006-b2 < 2026.12.006 < 2026.12.006-c1
+    < 2026.12.007-b1. Comparaison NUMÉRIQUE (jamais de chaînes : « -b10 » est après « -b9 »,
+    « -c10 » après « -c9 »). Rang : bêta 0, stable 1, correction 2. Une version de format
+    inconnu reste comparable (base numérique, rang -1 : avant toute version valide de même
+    base), sans jamais lever d'exception.
+    """
+    raw = str(version or "").strip()
+    m = _UPD_TAG_RE.match(raw)
+    if m:
+        year, month, build, kind, num = m.groups()
+        rank = 0 if kind == "b" else (2 if kind == "c" else 1)
+        return (int(year), int(month), int(build), rank, int(num) if num else 0)
     parts = []
-    for piece in base.split("."):
+    for piece in raw.partition("-")[0].split("."):
         try:
             parts.append(int(piece))
         except ValueError:
             parts.append(0)
     while len(parts) < 3:
         parts.append(0)
-    try:
-        corr_i = int(corr) if corr else 0
-    except ValueError:
-        corr_i = 0
-    return (tuple(parts[:3]), corr_i)
+    return (parts[0], parts[1], parts[2], -1, 0)
+
+
+def _upd_channel() -> str:
+    """Canal de mise à jour : « stable » (défaut) ou « beta » (pré-releases incluses)."""
+    return "beta" if _upd_conf("update_channel") == "beta" else "stable"
 
 
 def _upd_latest_release() -> dict:
@@ -73,6 +89,77 @@ def _upd_latest_release() -> dict:
     return {"version": tag,
             "published_at": str(data.get("published_at") or ""),
             "url": str(data.get("html_url") or f"https://github.com/{UPD_REPO}/releases/tag/{tag}")}
+
+
+def _upd_list_releases() -> list:
+    """Liste des releases publiées (brouillons exclus) — canal bêta.
+
+    Un seul appel réseau par vérification, conditionnel : l'ETag de la réponse précédente est
+    renvoyé en « If-None-Match » et un 304 réutilise la liste en cache (sans consommer le quota
+    GitHub). Les limites de l'API sont respectées : un 403/429 (quota épuisé) remonte une erreur
+    explicite avec l'heure de réinitialisation, jamais une boucle de relance.
+    """
+    import urllib.error
+    import urllib.request
+    rows = _upd_rows()
+    etag = str(rows.get("upd_beta_etag") or "")
+    try:
+        cached = json.loads(str(rows.get("upd_beta_cache") or "[]"))
+    except ValueError:
+        cached = []
+    if not isinstance(cached, list):
+        cached = []
+    headers = {"User-Agent": f"Cohors/{VERSION}", "Accept": "application/vnd.github+json"}
+    if etag:
+        headers["If-None-Match"] = etag
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{UPD_REPO}/releases?per_page=100", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            new_etag = str(resp.headers.get("ETag") or "")
+            remaining = str(resp.headers.get("X-RateLimit-Remaining") or "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and cached:
+            return cached
+        if exc.code in (403, 429):
+            hdrs = exc.headers or {}
+            reset = hdrs.get("X-RateLimit-Reset") or ""
+            retry = hdrs.get("Retry-After") or ""
+            detail = f"quota GitHub épuisé (HTTP {exc.code})"
+            if reset:
+                detail += f" — réinitialisation à {int(reset)} (epoch)"
+            elif retry:
+                detail += f" — réessayer dans {retry} s"
+            raise RuntimeError(detail) from exc
+        raise
+    items = []
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict) or item.get("draft"):
+            continue
+        tag = str(item.get("tag_name") or "").strip()
+        if not _UPD_TAG_RE.match(tag):
+            continue
+        items.append({"version": tag,
+                      "published_at": str(item.get("published_at") or ""),
+                      "url": str(item.get("html_url")
+                                 or f"https://github.com/{UPD_REPO}/releases/tag/{tag}"),
+                      "prerelease": bool(item.get("prerelease"))})
+    _upd_set({"upd_beta_cache": json.dumps(items, ensure_ascii=False),
+              "upd_beta_etag": new_etag,
+              "upd_beta_remaining": remaining})
+    return items
+
+
+def _upd_beta_release() -> dict:
+    """Release la plus récente selon `_upd_vtuple`, pré-releases COMPRISES (canal bêta).
+
+    Une stable plus récente que la dernière bêta est donc proposée aussi ; brouillons et tags
+    hors format sont écartés en amont par `_upd_list_releases`."""
+    items = [r for r in _upd_list_releases() if r.get("version")]
+    if not items:
+        raise ValueError("aucune release publiée")
+    return max(items, key=lambda r: _upd_vtuple(r["version"]))
 
 
 def _upd_read_json(path: Path) -> dict:
@@ -96,7 +183,12 @@ def _upd_sims_busy() -> bool:
 
 def _upd_state() -> dict:
     rows = _upd_rows()
+    channel = _upd_channel()
     latest_v = str(rows.get("upd_latest") or "")
+    # La cible mémorisée ne vaut que pour le canal où elle a été trouvée : après un passage
+    # bêta → stable, la bêta encore enregistrée n'est jamais proposée (aucun retour arrière).
+    if str(rows.get("upd_latest_channel") or "stable") != channel:
+        latest_v = ""
     req = _upd_read_json(_UPD_REQUEST)
     app = _upd_read_json(_UPD_APPLIER)
     available = bool(latest_v) and _upd_vtuple(latest_v) > _upd_vtuple(VERSION)
@@ -125,7 +217,8 @@ def _upd_state() -> dict:
                     "running_at": float(app.get("running_at") or 0),
                     "failed": str(app.get("failed") or "")},
         "settings": {"upd_check_h": check_h,
-                     "upd_apply_auto": _upd_conf("upd_apply_auto") == "1"},
+                     "upd_apply_auto": _upd_conf("upd_apply_auto") == "1",
+                     "update_channel": channel},
         "sims_busy": _upd_sims_busy(),
     }
 
@@ -136,10 +229,12 @@ def _upd_run_check() -> dict:
     Met aussi à jour la ligne « Mises à jour » de la page Jobs, quel que soit le déclencheur.
     """
     now = time.time()
+    channel = _upd_channel()
     try:
-        rel = _upd_latest_release()
+        rel = _upd_latest_release() if channel == "stable" else _upd_beta_release()
         _upd_set({"upd_latest": rel["version"], "upd_latest_at": rel["published_at"],
-                  "upd_latest_url": rel["url"], "upd_checked": now, "upd_error": ""})
+                  "upd_latest_url": rel["url"], "upd_latest_channel": channel,
+                  "upd_checked": now, "upd_error": ""})
         _job_status_set("update", detail=f"vérification OK — dernière {rel['version']}")
     except Exception as exc:  # noqa: BLE001 — réseau/API : on note l'échec, rien ne casse
         err = f"{type(exc).__name__} : {exc}"[:200]

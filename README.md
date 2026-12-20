@@ -436,13 +436,26 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   the start of the next update, but never while `update-hold` exists.
   Without the timer, the 🔎 check still works and the request simply waits (the panel says the
   updater is not installed).
+  - **Beta channel**: the same panel offers a channel selector — **Stable (production)**
+    (default) or **Beta** — and shows the channel next to the installed version (a beta build
+    is marked as such). On Stable the app only asks GitHub for the latest full release
+    (`/releases/latest`, which GitHub never points at a pre-release), so a beta is never
+    offered. On Beta it lists the published releases (`/releases`, cached with an ETag, one
+    conditional request per check, drafts ignored) and proposes the newest version by version
+    order — pre-releases included, and therefore also a stable newer than the last beta.
+    Switching from Beta back to Stable never downgrades: the instance waits for a stable newer
+    than the version it runs. Automatic updates follow the selected channel. Beta builds are
+    GitHub pre-releases whose images are tagged `:<version>` and `:beta`, never `:latest`.
 - Each Cohors release pins a dated SimulationCraft build. The worker pre-pulls it on start; set SIMC_IMAGE to override it. Maintainers update the pin with `python3 tools/bump_simc.py` (`--dry-run` to preview).
 
 ## Version
 
 Current version: `2026.12.005` (see [releases](https://github.com/LostInTheBugs/cohors/releases)).
 Versions follow CalVer `YEAR.MONTH.BUILD` — `2026.09.149` is the 149th build of September 2026;
-corrections add a `-cN` suffix (`2026.09.149-c2`).
+corrections add a `-cN` suffix (`2026.09.149-c2`). Pre-releases add `-bN`
+(`2026.12.006-b1`): they are published as GitHub pre-releases on the Beta channel only, and the
+matching stable (`2026.12.006`) ships the same code once the beta is validated. The install
+commands above always point to the latest stable, never to a beta.
 
 ## License
 
