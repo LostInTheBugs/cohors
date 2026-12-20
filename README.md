@@ -90,11 +90,16 @@ tools from being islands:
 ## Quick start
 
 ```bash
-git clone --branch 2026.12.004 --depth 1 https://github.com/LostInTheBugs/cohors.git
-cd cohors
-cp .env.example .env     # set DATA_DIR (absolute path, same on host and container) + ADMIN_*
-docker compose up -d --build
-# the app listens on 127.0.0.1:${PORT} (default 8030) — put a reverse proxy in front for TLS
+if [ -e cohors ]; then
+  echo "cohors/ already exists: already installed? Nothing was modified. See Backups & updates." >&2
+  false
+else
+  git clone --branch 2026.12.004 --depth 1 https://github.com/LostInTheBugs/cohors.git
+  cd cohors
+  cp -n .env.example .env     # never overwrites an existing .env; set DATA_DIR (absolute path, same on host and container) + ADMIN_*
+  docker compose up -d --build
+  # the app listens on 127.0.0.1:${PORT} (default 8030) — put a reverse proxy in front for TLS
+fi
 ```
 
 On first start, an admin account is created from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. Then set
