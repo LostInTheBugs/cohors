@@ -245,7 +245,7 @@ def api_wishlist(request: Request):
         items.sort(key=lambda it: 0 if it["prio"] else (1 if it["bis"] else 2))
         chars_out = [dict(c) for c in chars]
         tmins = track_mins(conn)
-        got = _loot_received(conn, [c["name"] for c in chars], [it["item_id"] for it in items])
+        got = _loot_received(conn, [(c["realm"], c["name"]) for c in chars], [it["item_id"] for it in items])
     for it in items:                           # butin de raid noté par l'addon (🎁 reçu le …)
         it["received"] = got.get(int(it["item_id"] or 0), [])[:3]
     for ch in chars_out:

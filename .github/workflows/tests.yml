@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for sc in full calendar apifail noprofs slash legacy openbtn noapi closemid unreadable logout wishlist loot; do
+          for sc in full calendar apifail noprofs slash legacy openbtn noapi closemid unreadable logout wishlist loot crossrealm lc1compat migration; do
             echo "=== scénario $sc ==="
             COHORS_SCENARIO=$sc lua5.1 tools/addon-harness.lua
           done

@@ -6,6 +6,34 @@ import time
 from app import secretbox
 from app.core.auth import _session_key
 from app.core.db import _db, _db_lock
+from app.core.identity import char_key, name_key, realm_slug
+
+
+def _migrate_loot_identity(conn) -> None:
+    """Migration idempotente de loot_history vers la clé canonique « royaume|nom ».
+
+    Règle (même que l'addon) : un ancien nom sans royaume qui correspond à UN SEUL personnage
+    connu (char_links + char_snapshots) est associé à son royaume ; plusieurs candidats → la
+    ligne est marquée ambiguë (ambig=1), conservée, jamais attribuée au hasard. Aucune ligne
+    perdue. Relancée, la migration ne sélectionne plus rien (realm renseigné ou ambig=1)."""
+    known: dict[str, set] = {}
+    for table in ("char_links", "char_snapshots"):
+        for r in conn.execute(f"SELECT DISTINCT realm, name FROM {table}").fetchall():
+            nm = name_key(r["name"])
+            rl = realm_slug(r["realm"])
+            if nm and rl:
+                known.setdefault(nm, set()).add(rl)
+    rows = conn.execute(
+        "SELECT rowid AS rid, char, name FROM loot_history WHERE realm='' AND ambig=0").fetchall()
+    for r in rows:
+        raw = r["name"] if (r["name"] or "").strip() else r["char"]
+        nm = name_key(raw)
+        realms = sorted(known.get(nm, set()))
+        if len(realms) == 1:
+            conn.execute("UPDATE OR IGNORE loot_history SET char=?, realm=?, ambig=0 WHERE rowid=?",
+                         (char_key(nm, realms[0]), realms[0], r["rid"]))
+        else:
+            conn.execute("UPDATE loot_history SET ambig=1 WHERE rowid=?", (r["rid"],))
 
 
 def _init_db() -> None:
@@ -557,6 +585,14 @@ def _init_db() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_loot_history_char ON loot_history(char, at)")
+        # v2026.12.00x — identité complète : clé « royaume|nom ». Les lignes déjà en base
+        # (ancienne clé sans royaume) sont migrées une fois, sans perte ni attribution hasardeuse.
+        _lh_cols = {r["name"] for r in conn.execute("PRAGMA table_info(loot_history)").fetchall()}
+        if "realm" not in _lh_cols:
+            conn.execute("ALTER TABLE loot_history ADD COLUMN realm TEXT NOT NULL DEFAULT ''")
+        if "ambig" not in _lh_cols:
+            conn.execute("ALTER TABLE loot_history ADD COLUMN ambig INTEGER NOT NULL DEFAULT 0")
+        _migrate_loot_identity(conn)
         # v2026.10.053 — historique des événements du calendrier in-game : l'addon n'exporte que les
         # événements à venir, on garde la dernière version connue de chacun pour le croiser avec les
         # logs (inscrits absents). Une ligne par événement (clé id:/ts: de gcal_meta).

@@ -459,7 +459,8 @@ def test_addon_harness_step_fails_on_scenario_error():
     assert "set -euo pipefail" in blocks[0]
     assert re.search(r"^\s+shell:\s*bash\s*$", text, re.M)
     for sc in ("full", "calendar", "apifail", "noprofs", "slash", "legacy", "openbtn",
-               "noapi", "closemid", "unreadable", "logout", "wishlist", "loot"):
+               "noapi", "closemid", "unreadable", "logout", "wishlist", "loot",
+               "crossrealm", "lc1compat", "migration"):
         assert sc in blocks[0], f"scénario {sc} absent de l'étape CI"
 
 
