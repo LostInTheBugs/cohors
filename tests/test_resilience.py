@@ -54,6 +54,8 @@ with M._db_lock, M._db() as conn:
     out["tables"] = sorted(r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
     out["cols"] = {t: sorted(c["name"] for c in conn.execute(f"PRAGMA table_info({t})")) for t in out["tables"]}
     out["counts"] = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in out["tables"]}
+    out["indexes"] = sorted(r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"))
 st = {}
 m = TestClient(M.app)
 st["login_member"] = m.post("/api/login", json={"email": "mig-member@test.local", "password": "test-pw-123"},
@@ -102,6 +104,8 @@ def test_old_database_migrates_to_current_schema(fixture, tmp_path):
     assert set(ref["tables"]) <= set(got["tables"]), set(ref["tables"]) - set(got["tables"])
     for t in ref["tables"]:
         assert set(ref["cols"][t]) <= set(got["cols"][t]), (t, set(ref["cols"][t]) - set(got["cols"][t]))
+    # ... et les index : une base existante reçoit ceux créés depuis (ex. idx_sims_created)
+    assert set(ref["indexes"]) <= set(got["indexes"]), set(ref["indexes"]) - set(got["indexes"])
     # aucune ligne perdue
     lost = {t: (n, got["counts"].get(t)) for t, n in before.items() if (got["counts"].get(t) or 0) < n}
     assert not lost, lost
@@ -110,6 +114,51 @@ def test_old_database_migrates_to_current_schema(fixture, tmp_path):
     assert not bad, bad
     assert got["me"]["chars"] == 2 and got["me"]["role"] == "member"
     assert (4242, "myth", True) in [tuple(w) for w in got["wish"]]
+
+
+_INDEX_PROBE = r'''
+import json, os, sqlite3
+db = os.path.join(os.environ["DATA_DIR"], "wow.sqlite")
+c = sqlite3.connect(db)
+# base « d'avant » : table sims peuplée, SANS idx_sims_created (seuls les index de l'époque)
+c.execute("CREATE TABLE sims (id TEXT PRIMARY KEY, created REAL NOT NULL, ip TEXT NOT NULL,"
+          " label TEXT NOT NULL DEFAULT '', iterations INTEGER NOT NULL, status TEXT NOT NULL,"
+          " error TEXT, input_hash TEXT NOT NULL, input_file TEXT NOT NULL)")
+c.executemany("INSERT INTO sims (id, created, ip, iterations, status, input_hash, input_file)"
+              " VALUES (?,?,?,?,?,?,?)",
+              [(f"s{i}", float(i), "192.0.2.1", 1000, "done", f"h{i}", "f") for i in range(300)])
+c.commit()
+c.close()
+import app.main as M
+M._init_db()
+M._init_db()                                  # idempotent
+with M._db_lock, M._db() as conn:
+    idx = sorted(r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"))
+    plan = [r["detail"] for r in conn.execute(
+        "EXPLAIN QUERY PLAN SELECT * FROM sims ORDER BY created DESC LIMIT 50")]
+    plan_notifs = [r["detail"] for r in conn.execute(
+        "EXPLAIN QUERY PLAN SELECT id, kind, data, seen, created FROM notifs"
+        " WHERE email=? ORDER BY created DESC LIMIT 20", ("a@b.c",))]
+print("PROBE " + json.dumps({"indexes": idx, "plan": plan, "plan_notifs": plan_notifs}))
+'''
+
+
+def test_sims_created_index_created_on_existing_database(tmp_path):
+    """Migration : une base existante (sans l'index) reçoit idx_sims_created au démarrage,
+    et la requête de la liste des simulations ne trie plus dans un B-tree temporaire.
+    Un index ASCENDANT sert aussi pour ORDER BY created DESC (parcours à l'envers)."""
+    env = dict(os.environ, DATA_DIR=str(tmp_path), COOKIE_SECURE="0")
+    p = subprocess.run([sys.executable, "-c", _INDEX_PROBE], cwd=str(ROOT), env=env,
+                       capture_output=True, text=True, timeout=180)
+    line = next((ln for ln in p.stdout.splitlines() if ln.startswith("PROBE ")), None)
+    assert line, f"{p.stdout[-2000:]}\n{p.stderr[-2000:]}"
+    out = json.loads(line[6:])
+    assert "idx_sims_created" in out["indexes"], out["indexes"]
+    assert any("idx_sims_created" in d for d in out["plan"]), out["plan"]
+    assert not any("TEMP B-TREE" in d for d in out["plan"]), out["plan"]
+    assert any("idx_notifs_email_created" in d for d in out["plan_notifs"]), out["plan_notifs"]
+    assert not any("TEMP B-TREE" in d for d in out["plan_notifs"]), out["plan_notifs"]
 
 
 # ------------------------------------------------------------------ pannes des API externes
