@@ -33,10 +33,17 @@ All notable changes to this project are documented in this file.
 - Image-based guilds already installed: the updater does not modify your `docker-compose.yml`,
   only `.env`. Your services keep the old `interval: 30s` probes, so an update may wait about
   30 seconds longer before being declared successful. This is harmless. If you want the new
-  5-second probes, download the current compose file again from the repository (as in the
-  README installation instructions) in the folder that holds your `docker-compose.yml`:
-  `curl -fsSLO https://raw.githubusercontent.com/LostInTheBugs/cohors/main/deploy/docker-compose.yml`
-  then `docker compose up -d`. Your `.env` and data stay as they are.
+  5-second probes, the simplest option is to edit your own `docker-compose.yml` and change
+  `interval: 30s` to `interval: 5s` in both healthchecks (the `app` and `worker` services),
+  then run `docker compose up -d`. To take the compose file shipped with this version instead,
+  do this in the folder that holds your `docker-compose.yml` — it saves a copy first, downloads
+  to a separate file and points at this version (`2026.12.004`), not at whatever `main` holds
+  later: `cp docker-compose.yml docker-compose.yml.bak`
+  `curl -fsSL -o docker-compose.yml.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.004/deploy/docker-compose.yml`
+  `diff docker-compose.yml.bak docker-compose.yml.new` — report your own settings (port, paths,
+  network, Traefik labels…) into `docker-compose.yml.new`, then
+  `mv docker-compose.yml.new docker-compose.yml` and `docker compose up -d`.
+  Your `.env` and data stay as they are.
 - Maintenance: the CI now has an update integration test running against a real Docker daemon
   and the GitHub Actions used by the workflows were updated. For you: nothing to do — future
   updates are tested on real Docker before shipping.
