@@ -1012,14 +1012,21 @@ class _FakeDocker:
     - `latest_version` : version que le tag `latest` (absent de `.env`) désigne dans le
       dépôt local — permet de modéliser un `:latest` local qui N'EST PAS la version qui
       tournait (le retour arrière doit redemander explicitement l'ancienne).
+    - `health` : état de santé par service (« healthy » / « unhealthy ») ; `unhealthy_versions` :
+      versions dont les services deviennent « unhealthy » après le `up` (bonne image, service
+      malade) — `up --wait` échoue alors comme le vrai Compose (« container … is unhealthy »).
+      `supports_wait=False` simule un Compose trop ancien : `up --help` n'annonce pas `--wait`.
     (Audit 2026-12 : les tests de rollback doivent porter sur l'état final du système,
     ce qui tourne, pas seulement sur le fichier .env.)"""
 
     def __init__(self, app, running=None, *, fail_pull=False, fail_up=False,
                  partial_up=False, fail_rollback_up=False, rollback_noop=False,
-                 latest_version="latest"):
+                 latest_version="latest", unhealthy_versions=(), supports_wait=True):
         self.app = app
         self.running = dict(running or {})
+        self.health = {service: "healthy" for service in self.running}
+        self.unhealthy_versions = set(unhealthy_versions)
+        self.supports_wait = supports_wait
         self.fail_pull = fail_pull
         self.fail_up = fail_up
         self.partial_up = partial_up
@@ -1028,6 +1035,7 @@ class _FakeDocker:
         self.latest_version = latest_version
         self.pulls = 0
         self.ups = 0
+        self.up_cmds = []
 
     def _env_tag(self):
         try:
@@ -1049,6 +1057,7 @@ class _FakeDocker:
             return
         if "compose up" in joined:
             self.ups += 1
+            self.up_cmds.append(list(cmd))
             if self.ups == 1 and self.fail_up:
                 raise RuntimeError("up échoué (faux Docker)")
             if self.ups == 2 and self.fail_rollback_up:
@@ -1063,10 +1072,24 @@ class _FakeDocker:
             else:
                 self.running["app"] = tag
                 self.running["worker"] = tag
+            for service in self.running:
+                self.health[service] = (
+                    "unhealthy" if self.running[service] in self.unhealthy_versions
+                    else "healthy")
+            if "--wait" in cmd:
+                for service in ("app", "worker"):
+                    if self.health.get(service) == "unhealthy":
+                        raise RuntimeError(
+                            f"container cohors-{service}-1 is unhealthy (faux Docker)")
             return
         raise AssertionError(f"commande inattendue : {joined}")
 
     def _docker_stdout(self, cmd):
+        if cmd[:4] == ["docker", "compose", "up", "--help"]:
+            return ("Usage: docker compose up [OPTIONS] [SERVICE...]\n"
+                    + ("  --wait  Wait for services to be running|healthy\n"
+                       "  --wait-timeout int  Maximum duration in seconds\n"
+                       if self.supports_wait else "  --remove-orphans  Remove containers\n"))
         if cmd[:4] == ["docker", "compose", "ps", "-q"]:
             service = cmd[-1]
             return f"cid-{service}" if service in self.running else ""
@@ -1283,6 +1306,74 @@ def test_update_rollback_failure_creates_hold_and_blocks_until_file_removed(tmp_
     st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
     assert st["result"] == "ok" and st.get("applied") == "2099.05.001", st
     assert not mod.HOLD.exists() and not mod.REQ.exists()
+
+
+def test_update_up_waits_for_health_and_fails_when_new_version_unhealthy(tmp_path, monkeypatch):
+    """Un service qui tourne avec la BONNE image mais reste « unhealthy » : `up --wait` échoue
+    (la commande porte `--wait` et `--wait-timeout`), le retour arrière est lancé et réussi,
+    le statut mentionne la santé, l'état final est l'ancienne version, saine."""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "unhealthy-new",
+        running={"app": "2099.01.001", "worker": "2099.01.001"},
+        unhealthy_versions=("2099.04.005",))
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    assert fake.ups == 2, "le retour arrière doit relancer un « up »"
+    assert len(fake.up_cmds) == 2
+    for cmd in fake.up_cmds:
+        assert "--wait" in cmd and "--wait-timeout" in cmd, cmd
+    # délai par défaut (180 s) quand UPDATE_WAIT_TIMEOUT est absente
+    assert fake.up_cmds[0][fake.up_cmds[0].index("--wait-timeout") + 1] == "180", fake.up_cmds[0]
+    assert fake.running == {"app": "2099.01.001", "worker": "2099.01.001"}
+    assert fake.health == {"app": "healthy", "worker": "healthy"}
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith("échec, retour à 2099.01.001 réussi"), st
+    assert "santé" in st["result"], st
+    assert "COHORS_TAG=2099.01.001" in (app / ".env").read_text(encoding="utf-8")
+    assert not mod.HOLD.exists()
+
+
+def test_update_rollback_unhealthy_reports_intervention_and_creates_hold(tmp_path, monkeypatch):
+    """Le retour arrière lui aussi malade (les deux versions sont « unhealthy ») : statut
+    « ÉCHOUÉ : intervention requise », fichier update-hold créé, demande archivée."""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "unhealthy-both",
+        running={"app": "2099.01.001", "worker": "2099.01.001"},
+        unhealthy_versions=("2099.01.001", "2099.04.005"))
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    assert fake.ups == 2
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith("échec, retour à 2099.01.001 ÉCHOUÉ : intervention requise"), st
+    assert "santé" in st["result"], st
+    assert mod.HOLD.exists(), "retour arrière ÉCHOUÉ (santé) : update-hold créé"
+    assert "bloqué" in st["result"] and str(mod.HOLD) in st["result"], st
+    assert mod.FAILED_REQ.exists() and not mod.REQ.exists()
+    assert fake.running == {"app": "2099.01.001", "worker": "2099.01.001"}
+    assert fake.health == {"app": "unhealthy", "worker": "unhealthy"}
+
+
+def test_update_refuses_compose_without_wait_before_any_action(tmp_path, monkeypatch):
+    """Compose trop ancien (pas de `--wait`) : échec clair AVANT toute action — aucun pull,
+    aucun up, `.env` et conteneurs intacts — avec un message qui dit de mettre à jour."""
+    mod, app, fake = _fake_updater(
+        monkeypatch, tmp_path, "old-compose",
+        running={"app": "2099.01.001", "worker": "2099.01.001"}, supports_wait=False)
+    (app / ".env").write_text("PORT=8031\nCOHORS_TAG=2099.01.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+
+    assert mod.main() == 1
+    assert fake.pulls == 0 and fake.ups == 0 and fake.up_cmds == []
+    assert fake.running == {"app": "2099.01.001", "worker": "2099.01.001"}
+    text = (app / ".env").read_text(encoding="utf-8")
+    assert "COHORS_TAG=2099.01.001" in text and "COHORS_TAG=2099.04.005" not in text
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert "--wait" in st["result"] and "mettez à jour Docker Compose" in st["result"], st
+    assert not mod.HOLD.exists()
 
 
 def test_upd_tick_auto_apply_does_not_retry_failed_version_or_when_hold(monkeypatch):

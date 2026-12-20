@@ -346,14 +346,24 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   The updater uses the **same `DATA_DIR` as your deployment** (from the environment, otherwise the
   `DATA_DIR=` line of the `.env` next to `docker-compose.yml`), so the panel can read its heartbeat.
   Image-based deployments (`deploy/docker-compose.yml`) pin `COHORS_TAG=<version>` in that same
-  `.env` (the compose file reads `${COHORS_TAG:-latest}`), pull the new images, then verify after
-  the restart that the running containers actually carry the requested version (OCI label
+  `.env` (the compose file reads `${COHORS_TAG:-latest}`), pull the new images, then start them
+  with `docker compose up -d --remove-orphans --wait --wait-timeout <N>` and verify after the
+  restart that the running containers actually carry the requested version (OCI label
   `org.opencontainers.image.version`) — a mismatch is reported as a failure, so the panel can
-  never claim a version that is not running. To roll back after a failure, the updater
+  never claim a version that is not running. `--wait` uses the healthchecks the services already
+  declare (the app's `/api/health`, the worker's Unix socket): a service that stays `unhealthy`
+  or exceeds the timeout is a failed update too, reported with its reason (a service not healthy)
+  instead of a raw exit code. `<N>` defaults to 180 seconds; set `UPDATE_WAIT_TIMEOUT` in the
+  updater's environment to change it. This needs Docker Compose v2.1.1 or newer (where `--wait`
+  appeared); on an older Compose the updater refuses to run **before** pulling or starting
+  anything, with a message telling you to upgrade Compose. The Compose healthchecks also use
+  `start_interval: 2s` (probes close together during `start_period`) which requires Docker
+  Engine 25.0 or newer and Docker Compose v2.20 or newer. To roll back after a failure (bad
+  version, failed healthcheck), the updater
   explicitly asks for the previous version instead of hoping it is still around: it pins
-  `COHORS_TAG=<previous version>` in `.env`, runs `docker compose up -d --remove-orphans`
-  (Docker Compose's default `pull_policy` is `missing`, so a missing image is pulled again)
-  and verifies that version is really running. The status reports "… réussi, épinglé sur X":
+  `COHORS_TAG=<previous version>` in `.env`, runs `docker compose up -d --remove-orphans
+  --wait --wait-timeout <N>` (Docker Compose's default `pull_policy` is `missing`, so a missing
+  image is pulled again) and verifies that version is really running and healthy. The status reports "… réussi, épinglé sur X":
   an installation that used to follow `:latest` ends up pinned to the release that was
   actually running. When no previous version is known (first install, missing OCI label),
   `.env` is restored and no rollback is claimed. A failed update is never retried

@@ -21,6 +21,8 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
+      # Probes rapprochées pendant start_period (Docker Engine 25.0+, Compose v2.20+).
+      start_interval: 2s
     volumes:
       # The Docker socket is mounted ONLY here.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -55,6 +57,8 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20s
+      # Probes rapprochées pendant start_period (Docker Engine 25.0+, Compose v2.20+).
+      start_interval: 2s
     env_file: [.env]
     extra_hosts:
       # Optional voice gateway (WebSpeak) running on the host: reachable via host.docker.internal.
