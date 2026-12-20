@@ -30,6 +30,14 @@ exactly the same code once this beta has been validated in game.
   Stable never downgrades: the instance simply waits for a newer stable. For you: the test
   instance can follow the beta from the panel while every other guild stays on Stable and
   never sees a beta.
+- README: joining the beta from 2026.12.005 or older is now documented as a one-time manual
+  step, for image and source deployments (backup first), with the way back to stable. The
+  channel selector and an updater that accepts `-bN` versions only exist once the beta is
+  installed, so an instance still on 2026.12.005 cannot reach the beta from the Updates panel
+  alone. For you: the first move to the beta is two commands instead of a guessing game, and the
+  way back is written down too — downgrading to 2026.12.005 starts but shows an empty
+  per-character loot history, so restore the database backup taken before the beta (or wait for
+  the stable 2026.12.006).
 - A safe manual restore tool (`deploy/restore-update.py`) for source-based installations:
   it previews the backup first, refuses unsafe or incomplete paths, and only removes the
   `update-hold` block with `--unhold` after a successful restore. For you: restoring the
