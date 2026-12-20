@@ -18,11 +18,16 @@ Modes :
     des échecs explicites — le panneau ne doit jamais annoncer une version qui ne tourne
     pas. L'épinglage rend le retour arrière possible ;
   - sources (`build:` dans docker-compose.yml) : archive de la version demandée téléchargée
-    depuis GitHub, arborescence actuelle sauvegardée (hors `.env`/`data/`), rsync, puis
-    `up -d --remove-orphans --build --wait --wait-timeout <N>` — même attente de santé et
-    même refus préalable d'un Compose sans `--wait` que le mode images. Un service malade
-    est un ÉCHEC : l'arborescence précédente est restaurée et reconstruite avec la même
-    attente ; si ce retour arrière échoue, `update-hold` est créé (intervention requise).
+    depuis GitHub dans un dossier temporaire, arborescence actuelle sauvegardée DURABLEMENT
+    sous `DATA_DIR/update-backups/<horodatage>-<version précédente>` (hors `.env`/`data/`/
+    `.git`), rsync, puis `up -d --remove-orphans --build --wait --wait-timeout <N>` — même
+    attente de santé et même refus préalable d'un Compose sans `--wait` que le mode images.
+    Un service malade est un ÉCHEC : l'arborescence précédente est restaurée et reconstruite
+    avec la même attente, puis la sauvegarde est supprimée ; si ce retour arrière échoue,
+    `update-hold` est créé (intervention requise) et la sauvegarde est CONSERVÉE (chemin
+    exact dans le statut et dans `update-hold`) pour une restauration manuelle après
+    redémarrage. Un dossier de sauvegarde à l'intérieur de APP_DIR hors exclusions rsync est
+    refusé AVANT toute action (sinon `rsync --delete` l'effacerait).
 
 Retour arrière (mode images) : la version précédemment tournée est DEMANDÉE explicitement
 (`COHORS_TAG=<ancienne>` épinglé dans `.env`, puis `up` ; Compose télécharge l'image si elle
@@ -415,19 +420,92 @@ def _rsync_excludes() -> list[str]:
     return args
 
 
+def _backups_root() -> Path:
+    """Dossier PERSISTANT des sauvegardes du mode sources, sous DATA_DIR (jamais /tmp :
+    /tmp est souvent un tmpfs vidé au redémarrage, ou nettoyé par systemd-tmpfiles, or un
+    admin qui répare redémarre souvent)."""
+    return DATA_DIR / "update-backups"
+
+
+def _check_backups_location() -> Path:
+    """Refuse AVANT toute action si la sauvegarde pouvait être emportée par le
+    `rsync --delete` de la synchro source. Deux cas autorisés : hors de APP_DIR (jamais
+    touché par rsync), ou dans APP_DIR sous une exclusion de premier niveau (data/ par
+    défaut). Sinon RuntimeError clair, sans téléchargement ni écriture."""
+    root = _backups_root().resolve()
+    app = APP_DIR.resolve()
+    try:
+        rel = root.relative_to(app)
+    except ValueError:
+        return root
+    excluded = {ex.rstrip("/") for ex in SOURCE_EXCLUDES}
+    if not rel.parts or rel.parts[0] not in excluded:
+        raise RuntimeError(
+            f"dossier de sauvegarde refusé : {root} est dans {app} hors des exclusions "
+            f"rsync ({', '.join(SOURCE_EXCLUDES)}) — une synchronisation --delete "
+            f"l'effacerait. Placez DATA_DIR hors de APP_DIR ou sous data/ "
+            f"(par exemple DATA_DIR=/srv/cohors-data). Aucune action n'a été effectuée.")
+    return root
+
+
+def _new_backup_dir(root: Path, previous_version: str) -> Path:
+    """Crée et retourne `<root>/<horodatage>-<version précédente>` (suffixe -2, -3… si
+    deux mises à jour tombent dans la même seconde)."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe = re.sub(r"[^0-9A-Za-z._-]", "_", previous_version or "inconnue") or "inconnue"
+    base = f"{stamp}-{safe}"
+    root.mkdir(parents=True, exist_ok=True)
+    candidate = root / base
+    n = 1
+    while candidate.exists():
+        n += 1
+        candidate = root / f"{base}-{n}"
+    candidate.mkdir()
+    return candidate
+
+
+def _app_version() -> str:
+    try:
+        return (APP_DIR / "VERSION").read_text(encoding="utf-8").strip() or "inconnue"
+    except OSError:
+        return "inconnue"
+
+
+def _prune_old_backups(keep: Path | None = None) -> None:
+    """Ménage disque : supprime les anciennes sauvegardes de update-backups/ au début
+    d'une nouvelle mise à jour. JAMAIS tant que update-hold existe : on ne supprime rien
+    sur une installation en attente de réparation manuelle."""
+    if HOLD.exists():
+        return
+    root = _backups_root()
+    if not root.is_dir():
+        return
+    for entry in root.iterdir():
+        if keep is not None and entry.resolve() == keep.resolve():
+            continue
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except OSError as exc:
+            log(f"nettoyage de l'ancienne sauvegarde {entry} impossible : {exc}")
+
+
 def _restore_source_tree(backup: Path) -> str:
     """Retour arrière du mode sources : remet l'arborescence sauvegardée avant la synchro
     (rsync --delete, mêmes exclusions qu'à l'aller : .env et data/ restent intacts) puis
     reconstruit et redémarre avec la MÊME attente de santé. Retourne le message de statut :
-    réussi, ou ÉCHOUÉ (intervention requise — main() crée alors `update-hold`)."""
+    réussi, ou ÉCHOUÉ (intervention requise — main() crée alors `update-hold` ; le chemin
+    de la sauvegarde conservée y figure, ainsi que dans le statut)."""
     try:
         run(["rsync", "-a", "--delete", *_rsync_excludes(),
              f"{backup}/", f"{APP_DIR}/"])
         _up_with_wait(build=True)
     except Exception as rollback_exc:
         return ("échec, retour à l'arborescence précédente ÉCHOUÉ : mode sources,"
-                f" intervention requise — bloqué, supprimez {HOLD} pour débloquer"
-                f" ({rollback_exc})")
+                f" intervention requise — copie de la version précédente conservée dans"
+                f" {backup} ; supprimez {HOLD} pour débloquer ({rollback_exc})")
     return "échec, retour à l'arborescence précédente réussi (mode sources)"
 
 
@@ -450,8 +528,11 @@ def apply_sources(version: str) -> None:
             "docker compose ne connaît pas l'option --wait (Docker Compose trop ancien) : "
             "mettez à jour Docker Compose (v2.1.1 ou plus récent — "
             "https://docs.docker.com/compose/install/). Aucune action n'a été effectuée.")
+    backups_root = _check_backups_location()   # refuse AVANT téléchargement/écriture
     log(f"télécharge {url}")
     tmp = Path(tempfile.mkdtemp(prefix="cohors-update-"))
+    backup: Path | None = None
+    keep_backup = False
     try:
         archive = tmp / "src.tar.gz"
         urllib.request.urlretrieve(url, archive)
@@ -466,19 +547,36 @@ def apply_sources(version: str) -> None:
         roots = [p for p in (tmp / "src").iterdir() if p.is_dir()]
         if not roots or not (roots[0] / "docker-compose.yml").exists():
             raise RuntimeError("archive inattendue (docker-compose.yml absent)")
-        # Copie de l'arborescence actuelle AVANT toute écriture : c'est elle qui permet le
-        # retour arrière une fois que rsync a remplacé les fichiers.
-        backup = tmp / "backup"
-        backup.mkdir()
-        run(["rsync", "-a", *_rsync_excludes(), f"{APP_DIR}/", f"{backup}/"])
+        # Copie PERSISTANTE de l'arborescence actuelle AVANT toute écriture : c'est elle qui
+        # permet le retour arrière — et la réparation manuelle si ce retour arrière échoue,
+        # y compris après un redémarrage (pas dans /tmp).
+        backup = _new_backup_dir(backups_root, _app_version())
+        try:
+            run(["rsync", "-a", *_rsync_excludes(), f"{APP_DIR}/", f"{backup}/"])
+        except Exception:
+            # La copie elle-même a échoué (disque plein…) : rien n'a été écrit dans
+            # APP_DIR, on retire la copie partielle et on s'arrête.
+            shutil.rmtree(backup, ignore_errors=True)
+            backup = None
+            raise
+        _prune_old_backups(keep=backup)
         try:
             run(["rsync", "-a", "--delete", *_rsync_excludes(),
                  f"{roots[0]}/", f"{APP_DIR}/"])
             _up_with_wait(build=True)
         except Exception as exc:
-            _attach_failure_status(exc, _restore_source_tree(backup))
+            note = _restore_source_tree(backup)
+            if "ÉCHOUÉ" in note:
+                keep_backup = True
+                try:
+                    exc.rollback_backup = str(backup)   # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            _attach_failure_status(exc, note)
             raise
     finally:
+        if backup is not None and not keep_backup:
+            shutil.rmtree(backup, ignore_errors=True)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -486,16 +584,25 @@ def main() -> int:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     blocked = ("échec, bloqué : retour arrière échoué, intervention requise"
                f" — supprimez {HOLD} pour débloquer")
+    try:
+        held = json.loads(HOLD.read_text(encoding="utf-8")) if HOLD.exists() else {}
+    except (OSError, ValueError):
+        held = {}
+    held_backup = str(held.get("backup") or "") if isinstance(held, dict) else ""
+    if held_backup:
+        blocked = ("échec, bloqué : retour arrière échoué, intervention requise — copie de la"
+                   f" version précédente conservée dans {held_backup} ; supprimez {HOLD}"
+                   f" pour débloquer")
     if HOLD.exists():
         if REQ.exists():
             if not DRY:
                 _archive_request()
             log(f"bloqué : demande refusée — supprimez {HOLD} pour débloquer")
-            status(result=blocked[:300], running="", running_at=0, blocked=True)
+            status(result=blocked[:1000], running="", running_at=0, blocked=True)
             return 1
         if STATS_PASSES:
             log("bloqué : aucune demande traitée")
-        status(result=blocked[:300], blocked=True)
+        status(result=blocked[:1000], blocked=True)
         return 0
     if not REQ.exists():
         if STATS_PASSES:            # journal discret : un passage sans demande n'a rien à faire
@@ -540,14 +647,17 @@ def main() -> int:
         if note:
             rollback_failed = "ÉCHOUÉ" in note
             if rollback_failed:
+                hold_data = {"at": time.time(), "version": version, "note": note}
+                backup_path = getattr(exc, "rollback_backup", "")
+                if backup_path:
+                    hold_data["backup"] = backup_path
                 try:
-                    HOLD.write_text(json.dumps(
-                        {"at": time.time(), "version": version, "note": note},
-                        ensure_ascii=False), encoding="utf-8")
+                    HOLD.write_text(json.dumps(hold_data, ensure_ascii=False),
+                                    encoding="utf-8")
                 except OSError as hold_exc:
                     note = f"{note} (écriture de {HOLD} impossible : {hold_exc})"
             log(f"ÉCHEC : {note} — {exc}")
-            status(result=f"{note} — {exc}"[:300], running="", running_at=0,
+            status(result=f"{note} — {exc}"[:1000], running="", running_at=0,
                    at=time.time(), failed=version, blocked=rollback_failed)
         else:
             log(f"ÉCHEC : {exc}")
