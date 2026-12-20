@@ -409,3 +409,16 @@ def test_workflow_actions_pinned_by_sha():
             if ref.startswith("./"):
                 continue
             assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref), f"{wf.name}: {ref} non épinglé"
+
+
+def test_readme_install_commands_pinned_and_safe():
+    """Les commandes d'installation du README sont figées sur VERSION (jamais main)
+    et refusent d'écraser une installation existante."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    v = (ROOT / "VERSION").read_text().strip()
+    assert "raw.githubusercontent.com/LostInTheBugs/cohors/main/" not in readme
+    urls = re.findall(r"raw\.githubusercontent\.com/LostInTheBugs/cohors/([^/]+)/", readme)
+    assert urls, "commandes d'installation absentes du README"
+    assert all(u == v for u in urls), f"URL raw non figée sur {v} : {urls}"
+    assert f"git clone --branch {v} --depth 1 https://github.com/LostInTheBugs/cohors.git" in readme
+    assert "if [ -e docker-compose.yml ] || [ -e .env ]; then" in readme
