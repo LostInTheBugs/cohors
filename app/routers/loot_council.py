@@ -14,19 +14,32 @@ from app.core.brand import _brand_identity
 from app.core.config import PUBLIC_BASE_URL
 from app.services import loothistory
 from app.services.bot import _bot_config
-from app.services.lootcouncil import council_export
+from app.services.lootcouncil import LC1_FORMAT, LC_FORMAT, council_export, council_export_lc1
 
 router = APIRouter()
 
 
 @router.get("/api/loot/export")
-def api_loot_export(request: Request):
-    """Officiers : texte « CohorsLC2 » à coller dans l'add-on avant le raid (onglet Loot)."""
+def api_loot_export(request: Request, format: str = "lc2"):
+    """Officiers : texte « CohorsLC2 » à coller dans l'add-on 1.17.0 avant le raid (onglet Loot).
+
+    `?format=lc1` : export de transition pour un add-on 1.16.1 (sans royaume) ; les personnages
+    dont le nom existe sur plusieurs royaumes sont omis, leur nombre est dans l'en-tête
+    X-Cohors-LC-Omitted.
+    """
     _require_officer(request)
-    body = council_export(_brand_identity()["guild_name"])
-    return Response(body, media_type="text/plain; charset=utf-8",
-                    headers={"Cache-Control": "no-store",
-                             "Content-Disposition": 'attachment; filename="cohors-loot.txt"'})
+    guild = _brand_identity()["guild_name"]
+    headers = {"Cache-Control": "no-store", "X-Cohors-LC-Omitted": "0"}
+    if (format or "").lower() == "lc1":
+        body, omitted, _names = council_export_lc1(guild)
+        headers["X-Cohors-LC-Format"] = LC1_FORMAT
+        headers["X-Cohors-LC-Omitted"] = str(omitted)
+        headers["Content-Disposition"] = 'attachment; filename="cohors-loot-lc1.txt"'
+    else:
+        body = council_export(guild)
+        headers["X-Cohors-LC-Format"] = LC_FORMAT
+        headers["Content-Disposition"] = 'attachment; filename="cohors-loot.txt"'
+    return Response(body, media_type="text/plain; charset=utf-8", headers=headers)
 
 
 class LootHistoryImport(BaseModel):
