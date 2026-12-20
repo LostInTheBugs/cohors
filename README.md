@@ -393,11 +393,27 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   itself fails, the updater enters a blocked state and refuses every new request until an
   administrator deletes the hold file `<DATA_DIR>/update-hold` (the exact path is shown in
   the panel status message), then deposits a new request. Source-based deployments work the same
-  way: they download the requested release tarball, back up the current source tree (excluding
-  `.env`, `data/`, `.git`), rsync the new tree and run `docker compose up -d --remove-orphans
-  --build --wait --wait-timeout <N>`. A service that stays unhealthy fails the update; the
-  previous tree is restored, rebuilt and waited on the same way, and if that rollback fails too
-  the updater enters the blocked state (`update-hold`).
+  way: they download the requested release tarball into a temporary directory, back up the
+  current source tree (excluding `.env`, `data/`, `.git`, `__pycache__` and
+  `docker-compose.override.yml`) into a **persistent** directory under `DATA_DIR`:
+  `<DATA_DIR>/update-backups/<timestamp>-<previous version>`. If `DATA_DIR` is outside the
+  repository that directory is never touched by the sync; if it is inside the repository it must
+  be `data/` (or another rsync exclusion), otherwise the updater refuses **before doing
+  anything**, because `rsync --delete` would erase the backup. It then rsyncs the new tree and
+  runs `docker compose up -d --remove-orphans --build --wait --wait-timeout <N>`. A service that
+  stays unhealthy fails the update; the previous tree is restored, rebuilt and waited on the same
+  way and the backup is then deleted. If that rollback fails too the updater enters the blocked
+  state (`update-hold`) and **keeps the backup**: the status and the hold file both show its exact
+  path. To restore by hand from that copy (the backup also survives a reboot, unlike `/tmp`):
+
+  ```sh
+  # BACKUP = exact path shown in the status / update-hold; APP = repository root (WorkingDirectory)
+  rsync -a --delete --exclude .env --exclude data/ --exclude .git --exclude __pycache__ --exclude docker-compose.override.yml "$BACKUP/" "$APP/"
+  docker compose up -d --build
+  ```
+
+  Then delete `<DATA_DIR>/update-hold` to unblock. Old copies in `update-backups/` are removed at
+  the start of the next update, but never while `update-hold` exists.
   Without the timer, the 🔎 check still works and the request simply waits (the panel says the
   updater is not installed).
 - Each Cohors release pins a dated SimulationCraft build. The worker pre-pulls it on start; set SIMC_IMAGE to override it. Maintainers update the pin with `python3 tools/bump_simc.py` (`--dry-run` to preview).

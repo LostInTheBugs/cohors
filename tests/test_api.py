@@ -1606,6 +1606,151 @@ def test_update_sources_refuses_compose_without_wait_before_any_action(tmp_path,
     assert not mod.HOLD.exists()
 
 
+def _source_backups(mod):
+    root = mod.DATA_DIR / "update-backups"
+    return sorted(p for p in root.iterdir()) if root.is_dir() else []
+
+
+def test_update_sources_success_prunes_old_backups_and_leaves_none(tmp_path, monkeypatch):
+    """Mode sources réussi : la sauvegarde de cette mise à jour est supprimée, et les
+    anciennes sauvegardes de update-backups/ sont nettoyées au début de la mise à jour."""
+    mod, app, fake, calls = _fake_sources_updater(monkeypatch, tmp_path, "src-prune")
+    root = mod.DATA_DIR / "update-backups"
+    old = root / "20200101-000000-2098.12.001"
+    old.mkdir(parents=True)
+    (old / "VERSION").write_text("2098.12.001\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 0
+    assert calls["download"] == 1 and fake.ups == 1
+    assert not old.exists(), "ancienne sauvegarde nettoyée au début de la mise à jour"
+    assert _source_backups(mod) == [], (
+        f"aucune sauvegarde ne doit rester après succès : {_source_backups(mod)}")
+
+
+def test_update_sources_successful_rollback_removes_backup(tmp_path, monkeypatch):
+    """Mode sources, échec santé puis retour arrière RÉUSSI : la sauvegarde est supprimée."""
+    mod, app, fake, _ = _fake_sources_updater(
+        monkeypatch, tmp_path, "src-rollback-ok",
+        unhealthy_versions=("2099.04.005",))
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 1
+    assert fake.ups == 2
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st["result"].startswith("échec, retour à l'arborescence précédente réussi"), st
+    assert not mod.HOLD.exists()
+    assert _source_backups(mod) == [], (
+        "aucune sauvegarde ne doit rester après retour arrière réussi : "
+        f"{_source_backups(mod)}")
+
+
+def test_update_sources_failed_rollback_keeps_persistent_backup_regression_2026_12_004(
+        tmp_path, monkeypatch):
+    """RÉGRESSION 2026.12.004 : la sauvegarde vivait dans tempfile.mkdtemp() et le
+    `finally: shutil.rmtree(tmp)` la supprimait TOUJOURS, même quand le retour arrière
+    ÉCHOUAIT — au moment précis où l'admin doit réparer à la main. Ici : retour arrière
+    ÉCHOUÉ -> la sauvegarde persiste sous DATA_DIR/update-backups/, contient l'ancienne
+    arborescence (hors .env/data), son chemin exact est dans le statut ET dans update-hold ;
+    elle n'est pas nettoyée tant que update-hold existe."""
+    mod, app, fake, _ = _fake_sources_updater(
+        monkeypatch, tmp_path, "src-rollback-keep",
+        unhealthy_versions=("2099.04.005",), fail_rollback_up=True)
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 1
+    assert fake.ups == 2
+    backups = _source_backups(mod)
+    assert len(backups) == 1, f"la sauvegarde doit être conservée : {backups}"
+    backup = backups[0]
+    assert backup.parent == mod.DATA_DIR / "update-backups"
+    assert "2099.01.001" in backup.name
+    assert (backup / "VERSION").read_text(encoding="utf-8").strip() == "2099.01.001"
+    assert (backup / "app.py").read_text(encoding="utf-8") == "ancien\n"
+    assert (backup / "docker-compose.yml").exists()
+    assert not (backup / ".env").exists(), ".env exclu de la sauvegarde"
+    assert not (backup / "data").exists(), "data/ exclu de la sauvegarde"
+
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert st.get("blocked") is True
+    assert st["result"].startswith(
+        "échec, retour à l'arborescence précédente ÉCHOUÉ : mode sources, intervention requise"), st
+    assert str(backup) in st["result"], st
+    assert str(mod.HOLD) in st["result"], st
+    assert mod.HOLD.exists()
+    hold = json.loads(mod.HOLD.read_text(encoding="utf-8"))
+    assert hold.get("backup") == str(backup), hold
+    assert str(backup) in hold.get("note", ""), hold
+
+    # update-hold présent : le ménage ne supprime RIEN (ni la copie, ni une ancienne).
+    old = backup.parent / "20200101-000000-2098.12.001"
+    old.mkdir()
+    mod._prune_old_backups()
+    assert backup.exists() and old.exists(), "aucune suppression tant que update-hold existe"
+    mod.REQ.write_text(json.dumps({"version": "2099.05.001", "by": "admin"}), encoding="utf-8")
+    assert mod.main() == 1
+    assert backup.exists() and old.exists()
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert str(backup) in st["result"] and str(mod.HOLD) in st["result"], st
+
+
+def test_update_sources_refuses_data_dir_inside_app_outside_exclusions(
+        tmp_path, monkeypatch):
+    """DATA_DIR à l'intérieur d'APP_DIR hors data/ (donc hors exclusions rsync) : refus
+    clair AVANT toute action — ni téléchargement, ni rsync (qui l'effacerait avec
+    --delete), ni up ; APP_DIR intact."""
+    mod, app, fake, calls = _fake_sources_updater(monkeypatch, tmp_path, "src-bad-datadir")
+    mod.DATA_DIR = app / "donnees-perso"
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    before = ((app / "VERSION").read_text(encoding="utf-8"),
+              (app / "app.py").read_text(encoding="utf-8"))
+    assert mod.main() == 1
+    assert calls["download"] == 0, "refus avant téléchargement"
+    assert fake.rsync_cmds == [] and fake.ups == 0 and fake.up_cmds == []
+    assert ((app / "VERSION").read_text(encoding="utf-8"),
+            (app / "app.py").read_text(encoding="utf-8")) == before
+    assert not (app / "donnees-perso" / "update-backups").exists(), (
+        "aucun dossier de sauvegarde créé avant refus")
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert "dossier de sauvegarde refusé" in st["result"], st
+    assert not mod.HOLD.exists()
+
+
+def test_update_sources_data_dir_inside_app_under_data_is_allowed(tmp_path, monkeypatch):
+    """DATA_DIR = APP_DIR/data (défaut) : autorisé car data/ est exclu du rsync --delete ;
+    la sauvegarde survit à la synchro et est nettoyée après succès."""
+    mod, app, fake, calls = _fake_sources_updater(monkeypatch, tmp_path, "src-data-inside")
+    mod.DATA_DIR = app / "data"
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 0
+    assert calls["download"] == 1 and fake.ups == 1
+    assert (app / "VERSION").read_text(encoding="utf-8").strip() == "2099.04.005"
+    assert (app / "data/keep.txt").read_text(encoding="utf-8") == "données\n"
+    assert _source_backups(mod) == []
+
+
+def test_update_sources_backup_copy_failure_leaves_app_intact(tmp_path, monkeypatch):
+    """Échec de la copie de sauvegarde (disque plein…) : arrêt AVANT de toucher à APP_DIR,
+    copie partielle retirée, pas de update-hold."""
+    mod, app, fake, calls = _fake_sources_updater(monkeypatch, tmp_path, "src-copy-fail")
+
+    def failing_run(cmd):
+        if cmd[0] == "rsync":
+            raise RuntimeError("rsync sauvegarde — code 11 : disque plein (faux)")
+        return fake.run(cmd)
+
+    monkeypatch.setattr(mod, "run", failing_run)
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 1
+    assert calls["download"] == 1
+    assert fake.rsync_cmds == [] and fake.ups == 0 and fake.up_cmds == []
+    assert (app / "VERSION").read_text(encoding="utf-8").strip() == "2099.01.001"
+    assert (app / "app.py").read_text(encoding="utf-8") == "ancien\n"
+    assert (app / ".env").read_text(encoding="utf-8") == "PORT=8031\n"
+    assert (app / "data/keep.txt").read_text(encoding="utf-8") == "données\n"
+    assert _source_backups(mod) == [], "copie partielle retirée"
+    assert not mod.HOLD.exists()
+    st = json.loads(mod.STATUS.read_text(encoding="utf-8"))
+    assert "disque plein" in st["result"], st
+
+
 def test_upd_tick_auto_apply_does_not_retry_failed_version_or_when_hold(monkeypatch):
     """L'application automatique ne redépose pas de demande pour une version dont la
     dernière tentative a échoué, ni tant que le fichier update-hold existe."""
