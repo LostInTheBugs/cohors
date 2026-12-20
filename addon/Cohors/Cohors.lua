@@ -2025,7 +2025,7 @@ local function lcParse(txt)
                         d.nambig = d.nambig + 1
                         key = "?|" .. lcName(nm) .. "#" .. d.nambig     -- jamais confondu avec un vrai perso
                     else
-                        key = lcName(nm)   -- CASSE VOLONTAIRE (preuve CI rouge)
+                        key = (slug ~= "" and slug or "?") .. "|" .. lcName(nm)
                     end
                     d.players[key] = { n = nm, c = cls, u = (u ~= "" and u or nil),
                         tn = tonumber(tn) or 0, to = tonumber(to) or 0, s = slots, g = tonumber(got) or 0,
@@ -2438,7 +2438,7 @@ local function lcOnLoot(encounterID, iid, link, _qty, player)
     local nm, rlm = lcSplit(player)
     if rlm == "" then rlm = lcOwnRealm() end
     local slug = lcRealmResolve(rlm, lcGet())
-    local key = lcName(nm)   -- CASSE VOLONTAIRE (preuve CI rouge)
+    local key = (slug ~= "" and slug or "?") .. "|" .. lcName(nm)
     if slug ~= "" then lcRemember(slug, nm) end
     Cohors_DB.lc_log = Cohors_DB.lc_log or {}
     local log = Cohors_DB.lc_log
