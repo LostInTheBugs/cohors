@@ -11,11 +11,12 @@ que DEMANDER. Ce script, lancé par le timer systemd `cohors-update.timer`, appl
 
 Modes :
   - images  (`image:` dans docker-compose.yml) : la version demandée est épinglée
-    (`COHORS_TAG=<version>` dans `.env`), puis `docker compose pull` et `up -d`. Après
-    redémarrage, la version réellement tournée est vérifiée via le label OCI
-    `org.opencontainers.image.version` ; un écart est un échec explicite — le panneau ne
-    doit jamais annoncer une version qui ne tourne pas. L'épinglage rend le retour arrière
-    possible ;
+    (`COHORS_TAG=<version>` dans `.env`), puis `docker compose pull` et `up -d --wait
+    --wait-timeout <N>` (attente de la santé déclarée par les healthchecks des services).
+    Après redémarrage, la version réellement tournée est vérifiée via le label OCI
+    `org.opencontainers.image.version` ; une santé en échec comme un écart de version sont
+    des échecs explicites — le panneau ne doit jamais annoncer une version qui ne tourne
+    pas. L'épinglage rend le retour arrière possible ;
   - sources (`build:` dans docker-compose.yml) : archive de la version demandée téléchargée
     depuis GitHub, synchronisée (rsync, hors `.env`/`data/`), puis `up -d --build`.
 
@@ -83,6 +84,7 @@ REPO = "LostInTheBugs/cohors"
 VERSION_RE = re.compile(r"^\d{4}\.\d{2}\.\d{3}(?:-c\d+)?$")
 DRY = "--dry-run" in sys.argv
 STATS_PASSES = "--verbose" in sys.argv   # journalise aussi les passages sans demande
+WAIT_TIMEOUT_DEFAULT = 180   # secondes laissées aux services pour devenir « healthy »
 
 
 def log(message: str) -> None:
@@ -112,6 +114,56 @@ def run(cmd: list[str]) -> None:
     res = subprocess.run(cmd, cwd=APP_DIR, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)} — code {res.returncode} : {(res.stderr or res.stdout).strip()[-400:]}")
+
+
+def wait_timeout() -> int:
+    """Délai (secondes) laissé aux services pour devenir « healthy » après le `up`
+    (`--wait-timeout`). La variable d'environnement `UPDATE_WAIT_TIMEOUT` le surcharge ; une
+    valeur absente, non numérique ou <= 0 retombe sur WAIT_TIMEOUT_DEFAULT."""
+    raw = os.environ.get("UPDATE_WAIT_TIMEOUT", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+        log(f"UPDATE_WAIT_TIMEOUT invalide ({raw!r}) : {WAIT_TIMEOUT_DEFAULT} s utilisé")
+    return WAIT_TIMEOUT_DEFAULT
+
+
+def _compose_up_wait_cmd() -> list[str]:
+    """Commande `up` de la mise à jour ET du retour arrière. `--wait` attend que chaque
+    service soit « healthy » (ceux sans healthcheck : « running ») ; Compose sort en erreur
+    (code 1) si un service devient « unhealthy » ou dépasse `--wait-timeout` (doc
+    `docker compose up` : « If the process encounters an error, the exit code for this
+    command is 1 »)."""
+    return ["docker", "compose", "up", "-d", "--remove-orphans", "--wait",
+            "--wait-timeout", str(wait_timeout())]
+
+
+def compose_supports_wait() -> bool:
+    """`--wait` existe depuis Docker Compose v2.1.1 : sur un Compose plus ancien la commande
+    sortirait en erreur. On refuse la mise à jour AVANT toute action (ni pull, ni up), avec
+    un message qui dit quoi mettre à jour — jamais de repli silencieux sans attente."""
+    out = _docker_stdout(["docker", "compose", "up", "--help"])
+    return "--wait" in out and "--wait-timeout" in out
+
+
+def _up_with_wait() -> None:
+    """`up` qui attend la santé des services. Un service « unhealthy » ou hors délai fait
+    échouer Compose : le message nomme la cause d'après sa sortie (« container … is
+    unhealthy ») au lieu d'un code de retour brut."""
+    try:
+        run(_compose_up_wait_cmd())
+    except RuntimeError as exc:
+        detail = str(exc)
+        low = detail.lower()
+        if "unhealthy" in low or "healthy" in low or "timeout" in low or "timed out" in low:
+            raise RuntimeError(
+                f"service pas en bonne santé (--wait, délai {wait_timeout()} s) : {detail}"
+            ) from exc
+        raise
 
 
 def source_mode() -> bool:
@@ -229,7 +281,8 @@ def _attach_failure_status(exc: BaseException, message: str) -> None:
 
 def _restore_after_failed_up(previous_running: str) -> str:
     """Demande explicitement l'ancienne version : épingle `COHORS_TAG=<previous_running>`
-    dans `.env` puis relance `docker compose up -d --remove-orphans`. Compose télécharge
+    dans `.env` puis relance `docker compose up -d --remove-orphans --wait --wait-timeout`
+    (le retour arrière attend aussi la santé). Compose télécharge
     l'image si elle n'est pas en local (`pull_policy` par défaut = `missing`), donc le
     retour arrière ne dépend pas d'une image `:latest` locale qui pourrait ne plus être
     celle qui tournait. Conséquence voulue : une installation sur `:latest` se retrouve
@@ -238,7 +291,7 @@ def _restore_after_failed_up(previous_running: str) -> str:
     requise, chemin du fichier de déblocage `update-hold` inclus)."""
     try:
         set_env_tag(previous_running)
-        run(["docker", "compose", "up", "-d", "--remove-orphans"])
+        _up_with_wait()
         verify_running_version(previous_running)
     except Exception as rollback_exc:
         return (f"échec, retour à {previous_running} ÉCHOUÉ : intervention requise"
@@ -266,7 +319,11 @@ def apply_images(version: str) -> None:
 
     Retour arrière (audit 2026-12) : restaurer `.env` n'est que la moitié du travail —
     l'état qui compte est ce qui TOURNE. La version réellement tournée avant la mise à jour
-    est mémorisée (labels OCI des conteneurs app et worker) en plus de `COHORS_TAG`. Échec
+    est mémorisée (labels OCI des conteneurs app et worker) en plus de `COHORS_TAG`.
+    Le `up` et celui du retour arrière attendent la santé (`--wait --wait-timeout`, voir
+    `_up_with_wait`) : un service « unhealthy » ou hors délai est un échec comme un écart de
+    version, et déclenche le même retour arrière. Un Compose sans `--wait` est refusé AVANT
+    toute action (`compose_supports_wait`). Échec
     pendant `pull` : rien n'a été remplacé, restaurer `.env` suffit. Échec après le début
     de `up` : la version précédente est DEMANDÉE explicitement (`_restore_after_failed_up`
     épingle `COHORS_TAG=<previous_running>` puis relance `docker compose up -d
@@ -276,8 +333,13 @@ def apply_images(version: str) -> None:
     est toujours relancée, avec le statut du retour arrière accroché dessus."""
     if DRY:
         log(f"dry-run : écrirait COHORS_TAG={version} dans .env ; "
-            "`docker compose pull` et `up -d` non exécutés")
+            "`docker compose pull` et `up -d --wait` non exécutés")
         return
+    if not compose_supports_wait():
+        raise RuntimeError(
+            "docker compose ne connaît pas l'option --wait (Docker Compose trop ancien) : "
+            "mettez à jour Docker Compose (v2.1.1 ou plus récent — "
+            "https://docs.docker.com/compose/install/). Aucune action n'a été effectuée.")
     env = APP_DIR / ".env"
     previous = get_env_tag()   # valeur précédente, ou None (absence) : restaurée en cas d'échec
     env_existed = env.exists()
@@ -297,7 +359,7 @@ def apply_images(version: str) -> None:
         _attach_failure_status(exc, "échec pendant pull, rien n'a changé")
         raise
     try:
-        run(["docker", "compose", "up", "-d", "--remove-orphans"])
+        _up_with_wait()
         verify_running_version(version)
     except Exception as exc:
         restore_env_file()

@@ -11,7 +11,9 @@
 #   - registre local localhost:5000 (registry:2) — indispensable, `docker compose pull`
 #     doit pouvoir télécharger les tags (une image seulement taguée en local échouerait) ;
 #   - images minimales busybox (pas les images Cohors) qui dorment, avec un ARG VERSION
-#     reporté dans le label org.opencontainers.image.version ;
+#     reporté dans le label org.opencontainers.image.version et un HEALTHCHECK simple
+#     (fichier /healthy présent dans l'image, intervalle 500ms) pour que `up --wait` ait une
+#     santé réelle à attendre ;
 #   - copie de deploy/docker-compose.yml avec le préfixe ghcr.io/lostinthebugs/ remplacé
 #     par localhost:5000/, ${COHORS_TAG} conservé, et les blocs qui dépendent de la vraie
 #     app retirés (volumes, socket, healthchecks, ports, extra_hosts) ;
@@ -24,6 +26,8 @@
 #   c) relance immédiate -> aucun pull/up (mêmes IDs de conteneurs), échec conservé
 #   d) installation sur :latest (pas de COHORS_TAG, :latest = V1), demande V3 ->
 #      retour arrière vers V1, .env épinglé V1
+#   e) V2 en marche, demande V4 (label CORRECT, healthcheck en échec : /healthy absent) ->
+#      échec pour santé, retour arrière vers V2 vérifié par docker inspect (version + healthy)
 #
 # Sortie en échec à la première vérification ratée (set -euo pipefail + assert).
 set -euo pipefail
@@ -37,6 +41,11 @@ V1="2026.01.001"
 V2="2026.01.002"
 V3="2026.01.003"
 V3_LABEL="2026.01.099"   # V3 cassée : le tag dit V3, le label annonce une autre version
+V4="2026.01.004"        # V4 malade : label correct, healthcheck en échec (/healthy absent)
+
+# `up --wait` échoue en quelques secondes sur un conteneur unhealthy (healthcheck 500ms,
+# retries 1) : un petit délai suffit et garde le job sous la minute.
+export UPDATE_WAIT_TIMEOUT="${UPDATE_WAIT_TIMEOUT:-20}"
 
 fail() { echo "ÉCHEC: $*" >&2; exit 1; }
 ok() { echo "OK: $*"; }
@@ -50,6 +59,7 @@ assert_contains() { # aiguille botte message
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cohors-update-it.XXXXXX")"
 S1=""
 S2=""
+S3=""
 
 compose() { # dir args...
   local dir="$1"; shift
@@ -69,6 +79,17 @@ label_of() { # dir service
   docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' \
     "$(cid_of "$1" "$2")"
 }
+health_of() { # dir service
+  docker inspect --format '{{.State.Health.Status}}' "$(cid_of "$1" "$2")"
+}
+wait_healthy() { # dir service [max_s]
+  local i max="${3:-30}"
+  for i in $(seq 1 "$max"); do
+    [ "$(health_of "$1" "$2")" = "healthy" ] && return 0
+    sleep 1
+  done
+  fail "le service '$2' n'est pas devenu healthy en ${max}s (état: $(health_of "$1" "$2"))"
+}
 env_tag() { # dir
   grep -E '^COHORS_TAG=' "$1/.env" 2>/dev/null | tail -n1 | cut -d= -f2 || true
 }
@@ -83,6 +104,7 @@ cleanup() {
   set +e
   [ -n "$S1" ] && compose "$S1" down -v --remove-orphans >/dev/null 2>&1
   [ -n "$S2" ] && compose "$S2" down -v --remove-orphans >/dev/null 2>&1
+  [ -n "$S3" ] && compose "$S3" down -v --remove-orphans >/dev/null 2>&1
   if [ "$STARTED_REGISTRY" = 1 ]; then
     docker rm -f "$REGISTRY_CONTAINER" >/dev/null 2>&1
   fi
@@ -108,7 +130,11 @@ mkdir -p "$WORK/ctx"
 cat > "$WORK/Dockerfile" <<'EOF'
 FROM busybox:1.36
 ARG VERSION
+ARG HEALTHY=1
 LABEL org.opencontainers.image.version="$VERSION"
+# Sante simple : un fichier present dans l image (HEALTHY=0 le retire -> unhealthy).
+RUN [ "$HEALTHY" = "1" ] && touch /healthy || true
+HEALTHCHECK --interval=500ms --timeout=2s --retries=1 --start-period=0s CMD test -f /healthy
 # sleep est PID 1 : il ignore SIGTERM, docker attendrait 10 s par conteneur a chaque
 # recreation (updater, retour arriere). SIGKILL rend l arret immediat, sans changer
 # ce que le test verifie (pull, labels, ps -q, remove-orphans).
@@ -116,8 +142,8 @@ STOPSIGNAL SIGKILL
 CMD ["sleep", "86400"]
 EOF
 
-build_and_push() { # tag label
-  docker build -q --build-arg "VERSION=$2" \
+build_and_push() { # tag label [healthy]
+  docker build -q --build-arg "VERSION=$2" --build-arg "HEALTHY=${3:-1}" \
     -t "$REGISTRY/cohors:$1" -t "$REGISTRY/cohors-simworker:$1" \
     -f "$WORK/Dockerfile" "$WORK/ctx" >/dev/null
   docker push -q "$REGISTRY/cohors:$1" >/dev/null
@@ -126,12 +152,13 @@ build_and_push() { # tag label
 build_and_push "$V1" "$V1"
 build_and_push "$V2" "$V2"
 build_and_push "$V3" "$V3_LABEL"
+build_and_push "$V4" "$V4" 0
 # :latest = V1 (installation sans COHORS_TAG)
 docker tag "$REGISTRY/cohors:$V1" "$REGISTRY/cohors:latest"
 docker tag "$REGISTRY/cohors-simworker:$V1" "$REGISTRY/cohors-simworker:latest"
 docker push -q "$REGISTRY/cohors:latest" >/dev/null
 docker push -q "$REGISTRY/cohors-simworker:latest" >/dev/null
-ok "images $V1, $V2, $V3 (label $V3_LABEL) et :latest poussées sur $REGISTRY"
+ok "images $V1, $V2, $V3 (label $V3_LABEL), $V4 (healthcheck en échec) et :latest poussées sur $REGISTRY"
 
 # --- 3. Préparation d'un APP_DIR temporaire ---------------------------------------
 prepare_app() { # dir
@@ -228,5 +255,33 @@ assert_eq "$V1" "$(label_of "$S2" worker)" "d) worker revenu en $V1"
 [ -f "$S2/data/update-request.failed.json" ] || fail "d) demande non archivée en update-request.failed.json"
 [ ! -e "$S2/data/update-hold" ] || fail "d) update-hold créé alors que le retour arrière a réussi"
 ok "scénario d"
+
+# Libère les noms de conteneurs (cohors-it-*) avant le scénario e
+compose "$S2" down -v --remove-orphans >/dev/null
+
+echo "=== Scénario e : $V2 en marche, demande $V4 (label correct, healthcheck en échec) -> échec santé + retour arrière ==="
+S3="$WORK/s3"
+prepare_app "$S3"
+printf 'COHORS_TAG=%s\n' "$V2" >> "$S3/.env"
+start_stack "$S3"
+wait_healthy "$S3" app
+wait_healthy "$S3" worker
+assert_eq "$V2" "$(label_of "$S3" app)" "e) app en $V2 avant la demande"
+assert_eq "$V2" "$(label_of "$S3" worker)" "e) worker en $V2 avant la demande"
+echo "{\"version\":\"$V4\",\"by\":\"integration\"}" > "$S3/data/update-request.json"
+rc=0; run_updater "$S3" || rc=$?
+assert_eq 1 "$rc" "e) apply-update.py doit échouer sur la santé"
+st="$(status_get "$S3" result)"
+assert_contains "retour à $V2 réussi, épinglé sur $V2" "$st" "e) statut de retour arrière"
+assert_contains "santé" "$st" "e) le statut doit mentionner la santé"
+assert_eq "$V4" "$(status_get "$S3" failed)" "e) version en échec"
+assert_eq "$V2" "$(env_tag "$S3")" "e) .env épinglé sur $V2"
+assert_eq "$V2" "$(label_of "$S3" app)" "e) app revenue en $V2"
+assert_eq "$V2" "$(label_of "$S3" worker)" "e) worker revenu en $V2"
+assert_eq "healthy" "$(health_of "$S3" app)" "e) app en état healthy (docker inspect)"
+assert_eq "healthy" "$(health_of "$S3" worker)" "e) worker en état healthy (docker inspect)"
+[ -f "$S3/data/update-request.failed.json" ] || fail "e) demande non archivée en update-request.failed.json"
+[ ! -e "$S3/data/update-hold" ] || fail "e) update-hold créé alors que le retour arrière a réussi"
+ok "scénario e"
 
 echo "TOUS LES SCÉNARIOS D'INTÉGRATION ONT RÉUSSI"
