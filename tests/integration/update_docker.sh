@@ -28,6 +28,10 @@
 #      retour arrière vers V1, .env épinglé V1
 #   e) V2 en marche, demande V4 (label CORRECT, healthcheck en échec : /healthy absent) ->
 #      échec pour santé, retour arrière vers V2 vérifié par docker inspect (version + healthy)
+#   f) V1 en marche, demande V2, l'updater est servi par un faux serveur HTTP local (RAW_BASE
+#      de la copie de test pointé sur 127.0.0.1) -> mise à jour OK, deploy/apply-update.py
+#      REMPLACÉ par le fichier du serveur, apply-update.py.bak présent, statut
+#      updater_self_update = « ok : … »
 #
 # Sortie en échec à la première vérification ratée (set -euo pipefail + assert).
 set -euo pipefail
@@ -60,6 +64,8 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/cohors-update-it.XXXXXX")"
 S1=""
 S2=""
 S3=""
+S4=""
+HTTP_PID=""
 
 compose() { # dir args...
   local dir="$1"; shift
@@ -105,6 +111,8 @@ cleanup() {
   [ -n "$S1" ] && compose "$S1" down -v --remove-orphans >/dev/null 2>&1
   [ -n "$S2" ] && compose "$S2" down -v --remove-orphans >/dev/null 2>&1
   [ -n "$S3" ] && compose "$S3" down -v --remove-orphans >/dev/null 2>&1
+  [ -n "$S4" ] && compose "$S4" down -v --remove-orphans >/dev/null 2>&1
+  [ -n "$HTTP_PID" ] && kill "$HTTP_PID" >/dev/null 2>&1
   if [ "$STARTED_REGISTRY" = 1 ]; then
     docker rm -f "$REGISTRY_CONTAINER" >/dev/null 2>&1
   fi
@@ -283,5 +291,47 @@ assert_eq "healthy" "$(health_of "$S3" worker)" "e) worker en état healthy (doc
 [ -f "$S3/data/update-request.failed.json" ] || fail "e) demande non archivée en update-request.failed.json"
 [ ! -e "$S3/data/update-hold" ] || fail "e) update-hold créé alors que le retour arrière a réussi"
 ok "scénario e"
+
+# Libère les noms de conteneurs (cohors-it-*) avant le scénario f
+compose "$S3" down -v --remove-orphans >/dev/null
+
+echo "=== Scénario f : auto-mise à jour de l'updater depuis un faux serveur HTTP local ==="
+HTTP_PORT="$(python3 - <<'EOF'
+import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()
+EOF
+)"
+mkdir -p "$WORK/www/$V2/deploy"
+{ sed -E "s/^UPDATER_VERSION = \"[^\"]+\"/UPDATER_VERSION = \"${V2}\"/" "$REPO_ROOT/deploy/apply-update.py"
+  printf '\n# SELF-UPDATED-BY-INTEGRATION\n'; } > "$WORK/www/$V2/deploy/apply-update.py"
+python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$WORK/www" >/dev/null 2>&1 &
+HTTP_PID=$!
+for _ in $(seq 1 30); do
+  curl -fsS -m 2 "http://127.0.0.1:$HTTP_PORT/$V2/deploy/apply-update.py" >/dev/null 2>&1 && break
+  sleep 1
+done
+curl -fsS -m 2 "http://127.0.0.1:$HTTP_PORT/$V2/deploy/apply-update.py" >/dev/null \
+  || fail "f) faux serveur d'updater injoignable sur 127.0.0.1:$HTTP_PORT"
+S4="$WORK/s4"
+prepare_app "$S4"
+printf 'COHORS_TAG=%s\n' "$V1" >> "$S4/.env"
+sed -i "s#^RAW_BASE = .*#RAW_BASE = \"http://127.0.0.1:${HTTP_PORT}\"#" "$S4/deploy/apply-update.py"
+grep -q "^RAW_BASE = \"http://127.0.0.1:${HTTP_PORT}\"" "$S4/deploy/apply-update.py" \
+  || fail "f) RAW_BASE non patché dans la copie de test de l'updater"
+start_stack "$S4"
+echo "{\"version\":\"$V2\",\"by\":\"integration\"}" > "$S4/data/update-request.json"
+rc=0; run_updater "$S4" || rc=$?
+assert_eq 0 "$rc" "f) apply-update.py doit réussir"
+assert_eq "ok" "$(status_get "$S4" result)" "f) statut résultat"
+assert_eq "$V2" "$(label_of "$S4" app)" "f) app en $V2"
+[ -f "$S4/deploy/apply-update.py.bak" ] || fail "f) sauvegarde apply-update.py.bak absente"
+grep -q "SELF-UPDATED-BY-INTEGRATION" "$S4/deploy/apply-update.py" \
+  || fail "f) le script n'a pas été remplacé par celui du serveur local"
+grep -q "SELF-UPDATED-BY-INTEGRATION" "$S4/deploy/apply-update.py.bak" \
+  && fail "f) la sauvegarde contient le nouveau script"
+grep -q "UPDATER_VERSION = \"$V2\"" "$S4/deploy/apply-update.py" \
+  || fail "f) marque UPDATER_VERSION non mise à jour"
+assert_contains "ok : updater $V2" "$(status_get "$S4" updater_self_update)" "f) statut d'auto-mise à jour"
+ok "scénario f"
 
 echo "TOUS LES SCÉNARIOS D'INTÉGRATION ONT RÉUSSI"

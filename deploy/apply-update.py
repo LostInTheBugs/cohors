@@ -40,6 +40,15 @@ réessayer. Si le retour arrière a ÉCHOUÉ, l'updater passe en état bloqué :
 nouvelle demande jusqu'à ce qu'un admin supprime `data/update-hold` (chemin indiqué dans le
 statut et le README).
 
+Auto-mise à jour (mode images) : après une mise à jour RÉUSSIE vers `X` (santé et version
+vérifiées), le script récupère `deploy/apply-update.py` AU TAG X
+(https://raw.githubusercontent.com/LostInTheBugs/cohors/X/deploy/apply-update.py, figé sur le
+tag), vérifie qu'il compile (`python3 -m py_compile`) et que sa marque `UPDATER_VERSION` est
+celle de X ou compatible, puis le remplace ATOMIQUEMENT (écriture à côté puis os.replace,
+l'ancien conservé en `apply-update.py.bak`). Un échec est noté dans le statut
+(`updater_self_update`) sans faire échouer la mise à jour. En mode sources, le rsync de la
+mise à jour remplace déjà `deploy/apply-update.py` : rien de plus n'est fait.
+
 Écrit `data/update-applier.json` (battement de cœur + dernier résultat, lu par le site)
 et journalise dans `data/update.log`.
 
@@ -90,6 +99,12 @@ LOG = DATA_DIR / "update.log"
 FAILED_REQ = DATA_DIR / "update-request.failed.json"
 HOLD = DATA_DIR / "update-hold"
 REPO = "LostInTheBugs/cohors"
+# Marque de version de CE script, recopiée dans le statut (`updater_version`) et vérifiée par
+# l'auto-mise à jour : un fichier récupéré au tag X doit porter X ou une marque compatible.
+# À bumper avec la release (VERSION) — sinon une mise à jour vers la nouvelle version garde
+# simplement l'updater courant (jamais d'échec de la mise à jour pour autant).
+UPDATER_VERSION = "2026.12.006-b2"
+RAW_BASE = f"https://raw.githubusercontent.com/{REPO}"
 VERSION_RE = re.compile(r"^\d{4}\.\d{2}\.\d{3}(?:-[bc]\d+)?$")
 DRY = "--dry-run" in sys.argv
 STATS_PASSES = "--verbose" in sys.argv   # journalise aussi les passages sans demande
@@ -111,6 +126,7 @@ def status(**updates) -> None:
             data = loaded
     except (OSError, ValueError):
         data = {}
+    data["updater_version"] = UPDATER_VERSION   # toujours la version du script qui écrit
     data["seen_at"] = time.time()
     data.update(updates)
     STATUS.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -580,6 +596,82 @@ def apply_sources(version: str) -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _version_key(version: str) -> tuple | None:
+    """Clé de comparaison des versions, même ordre que l'app (bêta < stable < correction) ;
+    None si le format n'est pas reconnu. Comparaison numérique (b10 > b9)."""
+    m = re.fullmatch(r"(\d{4})\.(\d{2})\.(\d{3})(?:-([bc])(\d+))?", str(version or "").strip())
+    if not m:
+        return None
+    year, month, build, kind, num = m.groups()
+    rank = 0 if kind == "b" else (2 if kind == "c" else 1)
+    return (int(year), int(month), int(build), rank, int(num) if num else 0)
+
+
+def _updater_mark(text: str) -> str | None:
+    m = re.search(r'^UPDATER_VERSION\s*=\s*"([^"]+)"', text, re.M)
+    return m.group(1) if m else None
+
+
+def _updater_mark_compatible(mark: str | None, version: str) -> bool:
+    """Marque du fichier récupéré AU TAG `version` : elle doit être celle du tag ou
+    compatible — même base CalVer et marque <= version (une stable reprend le code de sa
+    dernière bêta sans forcément rebumper la marque du script). Marque absente, illisible,
+    d'une autre base ou POSTÉRIEURE au tag : refusée (le fichier ne vient pas de ce tag)."""
+    if not mark or not VERSION_RE.match(mark) or not VERSION_RE.match(version):
+        return False
+    mk, vk = _version_key(mark), _version_key(version)
+    if mk is None or vk is None:
+        return False
+    return mk[:3] == vk[:3] and mk <= vk
+
+
+def self_update(version: str) -> str:
+    """Auto-mise à jour de l'updater de l'hôte après une mise à jour RÉUSSIE vers `version`.
+
+    Le fichier vient de GitHub en HTTPS, figé sur le tag de la version qui vient d'être
+    validée (santé + label OCI vérifiés) — même source et même confiance que l'image. Il est
+    contrôlé (compilation `python3 -m py_compile` + marque UPDATER_VERSION compatible), écrit
+    À CÔTÉ de la cible puis installé par `os.replace` (atomique, même système de fichiers) ;
+    l'ancien script est conservé en `apply-update.py.bak`. Ne lève jamais : retourne un
+    message pour le statut (« ok : … » ou « échec : … — ancien updater conservé ») — un
+    échec ici ne fait PAS échouer la mise à jour. En mode sources, le rsync a déjà remplacé
+    le script : cette fonction n'est pas appelée."""
+    target = APP_DIR / "deploy" / "apply-update.py"
+    if not target.is_file():
+        return f"échec : {target} absent — ancien updater conservé"
+    url = f"{RAW_BASE}/{version}/deploy/apply-update.py"
+    tmp = target.with_name(target.name + ".new")
+    backup = target.with_name(target.name + ".bak")
+    try:
+        urllib.request.urlretrieve(url, tmp)
+        check = subprocess.run([sys.executable, "-m", "py_compile", str(tmp)],
+                               capture_output=True, text=True)
+        if check.returncode != 0:
+            raise RuntimeError("py_compile : " + (check.stderr or check.stdout).strip()[-200:])
+        try:
+            text = tmp.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise RuntimeError(f"lecture impossible : {exc}")
+        mark = _updater_mark(text)
+        if not _updater_mark_compatible(mark, version):
+            raise RuntimeError(
+                f"marque UPDATER_VERSION {mark!r} incompatible avec le tag {version}")
+        saved_mode = os.stat(target).st_mode & 0o777
+        shutil.copy2(target, backup)          # ancien script gardé tel quel
+        try:
+            os.chmod(tmp, saved_mode)
+        except OSError:
+            pass
+        os.replace(tmp, target)               # remplacement atomique
+        return f"ok : updater {mark} récupéré au tag {version} (ancien dans {backup.name})"
+    except Exception as exc:  # noqa: BLE001 — jamais d'échec de la mise à jour pour ça
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return f"échec : {type(exc).__name__} : {exc} — ancien updater conservé"[:400]
+
+
 def main() -> int:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     blocked = ("échec, bloqué : retour arrière échoué, intervention requise"
@@ -670,9 +762,16 @@ def main() -> int:
     if DRY:
         status(result="dry-run ok", running="")
     else:
+        # Mode images : l'updater de l'hôte se met à jour lui-même depuis le tag validé.
+        # Mode sources : le rsync vient déjà de remplacer deploy/apply-update.py.
+        if mode == "images":
+            updater_note = self_update(version)
+            log(f"updater de l'hôte : {updater_note}")
+        else:
+            updater_note = "non requis (mode sources : le rsync a remplacé le script)"
         REQ.unlink(missing_ok=True)
         status(applied=version, at=time.time(), result="ok", running="",
-               failed="", blocked=False)
+               failed="", blocked=False, updater_self_update=updater_note)
     return 0
 
 

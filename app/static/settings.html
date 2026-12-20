@@ -392,6 +392,14 @@
         <h2>⬆️ Mises à jour de l'application</h2>
         <p class="sub" style="margin:4px 0 14px">Le site compare sa version à la dernière publiée du dépôt. Il ne peut pas redémarrer ses propres conteneurs : « Appliquer » dépose une demande, qu'un service de l'hôte exécute ensuite en quelques minutes (installation : voir le README, section Updates).</p>
 
+        <div id="upd-updater-banner" class="hidden" style="border:1px solid var(--warn); background:var(--card2); border-radius:11px; padding:12px 14px; margin-bottom:12px;">
+          <b>⚠️ Updater de l'hôte trop ancien pour le canal bêta et les nouvelles protections.</b>
+          <p class="note" style="margin:6px 0 8px">Exécutez une fois cette commande sur le serveur (elle se place elle-même dans le dossier de l'updater) :</p>
+          <pre id="upd-updater-cmd" style="margin:0 0 8px; white-space:pre-wrap; word-break:break-all; font-size:0.82em;"></pre>
+          <button class="small ghost" id="upd-updater-copy">Copier la commande</button>
+          <span class="note" id="upd-updater-msg"></span>
+        </div>
+
         <div style="border:1px solid var(--line); background:var(--card2); border-radius:11px; padding:12px 14px; margin-bottom:12px;">
           <div class="row" style="justify-content:space-between"><b>Version installée</b>&nbsp;<span id="upd-cur">…</span><span class="badge hidden" id="upd-cur-beta">bêta</span><span class="badge" id="upd-cur-channel">…</span><span class="badge" id="upd-badge">…</span></div>
           <p class="note" style="margin:8px 0 0" id="upd-line">…</p>
@@ -421,6 +429,7 @@
             <p class="note" style="margin:2px 0 8px 24px">Reçoit uniquement les versions stables publiées : une bêta n'est jamais proposée.</p>
             <label class="chk"><input type="radio" name="upd-channel" value="beta"> Bêta</label>
             <p class="note" style="margin:2px 0 0 24px">Reçoit aussi les pré-releases (« -bN »). Revenir en stable ne provoque jamais de retour arrière : la prochaine stable plus récente sera proposée le moment venu.</p>
+            <p class="note" style="margin:6px 0 0 24px">Repasser en Stable ne revient pas en arrière : l'instance attend la prochaine stable publiée (2026.12.006 pour cette bêta). Revenir à une stable plus ancienne n'est pas automatique — la base a été migrée — il faut une restauration de sauvegarde. <a href="#" id="upd-go-backup">Ouvrir la Sauvegarde</a></p>
           </div>
           <div class="row" style="margin-top:8px; flex-wrap:wrap">
             <label class="fld">Intervalle de vérification <select id="upd-check_h">
@@ -976,6 +985,9 @@ $("#mail-test").addEventListener("click", async () => {
 });
 
 // ---- Mises à jour de l'application ----
+// Commande unique quand l'updater de l'hôte est trop ancien (figée sur le tag 2026.12.006-b2 :
+// un script déjà installé sur l'hôte ne peut pas être changé à distance).
+const UPD_UPDATER_CMD = 'd=$(systemctl show -p WorkingDirectory --value cohors-update.service); d=${d:-/opt/cohors}; cd "$d" && cp deploy/apply-update.py deploy/apply-update.py.bak && curl -fsSL -o deploy/apply-update.py.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b2/deploy/apply-update.py && python3 -m py_compile deploy/apply-update.py.new && mv deploy/apply-update.py.new deploy/apply-update.py';
 function updRender(st) {
   const ap = st.applier || {};
   $("#upd-cur").textContent = "v" + st.current;
@@ -1017,8 +1029,14 @@ function updRender(st) {
   $("#upd-apply").disabled = !st.available || !!st.request;
   $("#upd-cancel").classList.toggle("hidden", !st.request);
   $("#upd-applier").innerHTML = ap.installed
-    ? `Application automatique sur ce serveur : <b>applicateur installé</b> (vu ${ago(ap.seen_at)})${ap.result && ap.result !== "ok" && ap.result !== "attente" ? ` · <span style="color:var(--err)">${esc(ap.result)}</span>` : ""}.`
+    ? `Application automatique sur ce serveur : <b>applicateur installé</b> (vu ${ago(ap.seen_at)})${ap.updater_version ? ` · updater ${esc(ap.updater_version)}` : ""}${ap.result && ap.result !== "ok" && ap.result !== "attente" ? ` · <span style="color:var(--err)">${esc(ap.result)}</span>` : ""}.`
     : "Application automatique sur ce serveur : <b>applicateur non installé</b> — la demande attend son installation (README, section Updates).";
+  const oldBanner = $("#upd-updater-banner");
+  if (oldBanner) {
+    oldBanner.classList.toggle("hidden", !st.updater_too_old);
+    const cmdEl = $("#upd-updater-cmd");
+    if (cmdEl) cmdEl.textContent = UPD_UPDATER_CMD;
+  }
   $("#upd-check_h").value = String(st.settings.upd_check_h);
   $("#upd-apply_auto").checked = !!st.settings.upd_apply_auto;
 }
@@ -1076,6 +1094,20 @@ $("#upd-save").addEventListener("click", async () => {
     msg.textContent = "✅ Enregistré.";
     toast("Réglages enregistrés ✓");
   } catch (e) { msg.innerHTML = `<span style="color:var(--err)">${esc(e.message || "Échec")}</span>`; }
+});
+
+const _updUpdaterCopy = $("#upd-updater-copy");
+if (_updUpdaterCopy) _updUpdaterCopy.addEventListener("click", async () => {
+  const msg = $("#upd-updater-msg");
+  try { await navigator.clipboard.writeText(UPD_UPDATER_CMD); msg.textContent = "Commande copiée."; }
+  catch (e) { msg.textContent = "Copie impossible — sélectionnez la commande."; }
+});
+
+const _updGoBackup = $("#upd-go-backup");
+if (_updGoBackup) _updGoBackup.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  const bk = $("#sbtn-sauvegarde");
+  if (bk) bk.click();
 });
 
 // ---- Synchronisations (jobs) ----

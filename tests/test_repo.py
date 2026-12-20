@@ -484,9 +484,14 @@ def test_readme_install_commands_pinned_and_safe():
     if not re.search(r"-[bc]\d+$", v):
         assert stable == v, f"dernière stable du CHANGELOG ({stable}) ≠ VERSION ({v})"
     assert "raw.githubusercontent.com/LostInTheBugs/cohors/main/" not in readme
-    urls = re.findall(r"raw\.githubusercontent\.com/LostInTheBugs/cohors/([^/]+)/", readme)
+    urls = re.findall(r"raw\.githubusercontent\.com/LostInTheBugs/cohors/([^/]+)/(\S+)", readme)
     assert urls, "commandes d'installation absentes du README"
-    assert all(u == stable for u in urls), f"URL raw non figée sur la stable {stable} : {urls}"
+    # Seule exception : la commande unique « rejoindre la bêta » (updater de l'hôte), figée
+    # sur le tag de la bêta courante et limitée à deploy/apply-update.py.
+    beta_updater = ("2026.12.006-b2", "deploy/apply-update.py")
+    bad = [u for u in urls if u[0] != stable and u != beta_updater]
+    assert not bad, f"URL raw non figée sur la stable {stable} : {bad}"
+    assert sum(1 for u in urls if u == beta_updater) == 1, "commande beta de l'updater absente"
     assert f"git clone --branch {stable} --depth 1 https://github.com/LostInTheBugs/cohors.git" in readme
     assert f"Current version: `{stable}`" in readme
     assert "if [ -e docker-compose.yml ] || [ -e .env ]; then" in readme
