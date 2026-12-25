@@ -1,21 +1,36 @@
 """Cohors — SQLite schema creation and idempotent migrations (run at startup and after a restore)."""
 from __future__ import annotations
 
+import os
+import sqlite3
 import time
 
 from app import secretbox
 from app.core.auth import _session_key
+from app.core.config import DATA_DIR, DB_PATH, VERSION
 from app.core.db import _db, _db_lock
-from app.core.identity import char_key, name_key, realm_slug
+from app.core.identity import char_key, name_key, parse_key, realm_slug
+
+DB_BACKUPS_KEPT = 2          # copies de la base gardées dans DATA_DIR/db-backups
 
 
 def _migrate_loot_identity(conn) -> None:
-    """Migration idempotente de loot_history vers la clé canonique « royaume|nom ».
+    """Migration idempotente de loot_history vers la clé canonique « royaume|nom » (colonne `ckey`).
+
+    ADDITIVE : la colonne `char` garde l'ancienne clé (nom seul), celle que lisent les versions
+    2026.12.005 et antérieures. Si une mise à jour échoue et que l'updater revient à l'ancienne
+    version, celle-ci retrouve donc tout son historique. Les bêtas 2026.12.006-b1 à -b3 avaient
+    réécrit `char` : ces lignes sont remises à l'ancienne forme.
 
     Règle (même que l'addon) : un ancien nom sans royaume qui correspond à UN SEUL personnage
     connu (char_links + char_snapshots) est associé à son royaume ; plusieurs candidats → la
     ligne est marquée ambiguë (ambig=1), conservée, jamais attribuée au hasard. Aucune ligne
     perdue. Relancée, la migration ne sélectionne plus rien (realm renseigné ou ambig=1)."""
+    for r in conn.execute(
+            "SELECT rowid AS rid, at, item_id, char FROM loot_history WHERE char LIKE '%|%'").fetchall():
+        nm = parse_key(r["char"])[1]
+        conn.execute("UPDATE loot_history SET ckey=?, char=?, at=? WHERE rowid=?",
+                     (r["char"], nm, free_loot_at(conn, r["at"], r["item_id"], nm), r["rid"]))
     known: dict[str, set] = {}
     for table in ("char_links", "char_snapshots"):
         for r in conn.execute(f"SELECT DISTINCT realm, name FROM {table}").fetchall():
@@ -30,13 +45,72 @@ def _migrate_loot_identity(conn) -> None:
         nm = name_key(raw)
         realms = sorted(known.get(nm, set()))
         if len(realms) == 1:
-            conn.execute("UPDATE OR IGNORE loot_history SET char=?, realm=?, ambig=0 WHERE rowid=?",
+            conn.execute("UPDATE loot_history SET ckey=?, realm=?, ambig=0 WHERE rowid=?",
                          (char_key(nm, realms[0]), realms[0], r["rid"]))
         else:
             conn.execute("UPDATE loot_history SET ambig=1 WHERE rowid=?", (r["rid"],))
+    conn.execute("UPDATE loot_history SET ckey=char WHERE ckey=''")
+
+
+def free_loot_at(conn, at: float, item_id: int, char: str) -> float:
+    """Instant libre pour (at, item_id, char), contrainte UNIQUE d'origine : deux homonymes de deux
+    royaumes qui reçoivent le même objet au même instant sont décalés d'une milliseconde."""
+    for i in range(50):
+        cand = float(at) + i / 1000
+        if conn.execute("SELECT 1 FROM loot_history WHERE at=? AND item_id=? AND char=?",
+                        (cand, item_id, char)).fetchone() is None:
+            return cand
+    return float(at) + 0.05
+
+
+def _backup_before_upgrade() -> None:
+    """Copie la base dans DATA_DIR/db-backups AVANT les migrations, au premier démarrage d'une nouvelle
+    version. Un échec (disque plein…) est journalisé sans empêcher le démarrage : les migrations sont
+    additives. Installation neuve ou version inchangée : rien."""
+    if not DB_PATH.exists():
+        return
+    try:
+        src = sqlite3.connect(str(DB_PATH), timeout=30)
+    except sqlite3.Error as exc:
+        print(f"[schema] sauvegarde avant mise à jour impossible : {exc}")
+        return
+    tmp = None
+    try:
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "users" not in tables:
+            return
+        row = (src.execute("SELECT value FROM meta WHERE key='app_version'").fetchone()
+               if "meta" in tables else None)
+        if row is not None and row[0] == VERSION:
+            return
+        folder = DATA_DIR / "db-backups"
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / "wow.sqlite.partial"
+        tmp.unlink(missing_ok=True)
+        dst = sqlite3.connect(str(tmp))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+        os.chmod(tmp, 0o600)
+        final = folder / f"wow-{time.strftime('%Y%m%d-%H%M%S')}-avant-{VERSION}.sqlite"
+        os.replace(tmp, final)
+        print(f"[schema] base sauvegardée avant la version {VERSION} : {final}")
+        for old in sorted(folder.glob("wow-*-avant-*.sqlite"))[:-DB_BACKUPS_KEPT]:
+            old.unlink(missing_ok=True)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"[schema] sauvegarde avant mise à jour impossible : {exc}")
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    finally:
+        src.close()
 
 
 def _init_db() -> None:
+    _backup_before_upgrade()
     with _db_lock, _db() as conn:
         conn.execute(
             """
@@ -597,6 +671,9 @@ def _init_db() -> None:
             conn.execute("ALTER TABLE loot_history ADD COLUMN realm TEXT NOT NULL DEFAULT ''")
         if "ambig" not in _lh_cols:
             conn.execute("ALTER TABLE loot_history ADD COLUMN ambig INTEGER NOT NULL DEFAULT 0")
+        if "ckey" not in _lh_cols:
+            conn.execute("ALTER TABLE loot_history ADD COLUMN ckey TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_loot_history_ckey ON loot_history(ckey, at)")
         _migrate_loot_identity(conn)
         # v2026.10.053 — historique des événements du calendrier in-game : l'addon n'exporte que les
         # événements à venir, on garde la dernière version connue de chacun pour le croiser avec les
@@ -662,6 +739,7 @@ def _init_db() -> None:
             if conn.execute("SELECT value FROM meta WHERE key=?", (_key,)).fetchone() is None:
                 conn.execute(_stmt)
                 conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (_key, str(int(time.time()))))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('app_version', ?)", (VERSION,))
         # v2026.10.002 — migration des secrets en clair vers enc:v1:
         # api_keys.client_secret
         for row in conn.execute("SELECT provider, client_secret FROM api_keys WHERE client_secret != '' AND client_secret NOT LIKE 'enc:v1:%'").fetchall():

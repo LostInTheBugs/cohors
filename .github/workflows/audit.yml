@@ -1,0 +1,26 @@
+name: Dependency audit
+# Known vulnerabilities in the locked Python dependencies. Separate from Tests on purpose: a CVE
+# published overnight must raise an alert, not block an unrelated pull request.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  push:
+    branches: [main]
+    paths: [requirements.lock, .github/workflows/audit.yml]
+  pull_request:
+    paths: [requirements.lock, .github/workflows/audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pip-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Audit requirements.lock
+        run: |
+          pip install pip-audit==2.10.1
+          pip-audit -r requirements.lock --disable-pip

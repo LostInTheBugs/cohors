@@ -1455,6 +1455,7 @@
   const TODAY = {
     "link_char": { "fr": "Lie tes personnages à ton compte pour savoir en un coup d'œil si tu es prêt pour le prochain raid.", "en": "Link your characters to your account to see at a glance whether you are ready for the next raid." },
     "not_signed": { "fr": "Tu n'as pas encore répondu au prochain raid : {title}.", "en": "You have not answered for the next raid yet: {title}." },
+    "not_signed_game": { "fr": "Tu n'as pas encore répondu au raid « {title} » dans le calendrier du jeu (d'après le dernier import).", "en": "You have not answered the “{title}” raid in the in-game calendar yet (as of the last import)." },
     "not_ready": { "fr": "{name} — {ench} enchantement(s) manquant(s), {sock} châsses vide(s).", "en": "{name} — {ench} missing enchant(s), {sock} empty socket(s)." },
     "not_ready_ench": { "fr": "{name} — {ench} enchantement(s) manquant(s).", "en": "{name} — {ench} missing enchant(s)." },
     "not_ready_sock": { "fr": "{name} — {sock} châsses vide(s).", "en": "{name} — {sock} empty socket(s)." },
@@ -1476,7 +1477,8 @@
     "status_yes": { "fr": "Inscrit ✓", "en": "Signed up ✓" },
     "status_no": { "fr": "Absent", "en": "Absent" },
     "status_maybe": { "fr": "Peut-être", "en": "Maybe" },
-    "status_none": { "fr": "Sans réponse", "en": "No answer yet" }
+    "status_none": { "fr": "Sans réponse", "en": "No answer yet" },
+    "status_not_invited": { "fr": "Pas sur la liste des invités", "en": "Not on the invite list" }
   };
   const ATTRS = ["placeholder", "title", "aria-label"];
 

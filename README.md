@@ -469,12 +469,15 @@ python3 worker/simrun.py --profile ./my-export.simc --iterations 10000 --outdir 
   - **Going back to stable after a beta**: pick **Stable** in the same panel. Nothing moves
     backwards: the instance waits for the next stable newer than the version it runs (the
     `2026.12.006` stable for the `2026.12.006-b3` beta) and offers it when published.
-    Returning to an OLDER stable (2026.12.005) is not automatic: the beta migrated the
-    database (loot history keys now carry the realm), so it needs a backup restore —
-    **Settings → Administration → Backup & restore** with the database backup taken before
-    the beta — and the older version pinned back in `.env` (`COHORS_TAG=2026.12.005`, then
-    `docker compose up -d --wait`). An older stable starts on that migrated database but
-    does not read the migrated per-character loot history.
+    Returning to an OLDER stable (2026.12.005) is never automatic. From 2026.12.006-b4 on it is
+    safe for the data: the loot history stays readable by 2026.12.005. Pin the older version in
+    `.env` (`COHORS_TAG=2026.12.005`), then `docker compose up -d --wait`. If you ran `-b1` to
+    `-b3`, install `-b4` or later first: it repairs the loot history at startup.
+  - **Database copies**: the first start of a new version copies the database to
+    `<DATA_DIR>/db-backups/` before changing it (the two most recent copies are kept, readable by
+    the app user only). To use one: `docker compose stop`, replace `<DATA_DIR>/wow.sqlite` with the
+    copy, delete `wow.sqlite-wal` and `wow.sqlite-shm` next to it, then `docker compose up -d --wait`.
+
 ## Version
 
 Current version: `2026.12.005` (see [releases](https://github.com/LostInTheBugs/cohors/releases)).

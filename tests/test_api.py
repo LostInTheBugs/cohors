@@ -3633,15 +3633,16 @@ def test_identity_realm_slugs_and_loot_migration():
         with M._db_lock, M._db() as conn:
             _migrate_loot_identity(conn)
             rows = {r["name"]: dict(r) for r in conn.execute(
-                "SELECT char, name, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402)").fetchall()}
-            assert rows["Bob"]["char"] == "hyjal|bob" and rows["Bob"]["realm"] == "hyjal" and rows["Bob"]["ambig"] == 0
+                "SELECT char, ckey, name, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402)").fetchall()}
+            assert rows["Bob"]["char"] == "bob"          # 2026.12.005 lit encore cette colonne (retour arrière)
+            assert rows["Bob"]["ckey"] == "hyjal|bob" and rows["Bob"]["realm"] == "hyjal" and rows["Bob"]["ambig"] == 0
             assert rows["Arthas"]["char"] == "arthas" and rows["Arthas"]["realm"] == ""
             assert rows["Arthas"]["ambig"] == 1         # deux royaumes connus : ambigu, conservé, non attribué
             snap = [dict(r) for r in conn.execute(
-                "SELECT char, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402) ORDER BY item_id").fetchall()]
+                "SELECT char, ckey, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402) ORDER BY item_id").fetchall()]
             _migrate_loot_identity(conn)                # relancée : aucun effet de plus
             again = [dict(r) for r in conn.execute(
-                "SELECT char, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402) ORDER BY item_id").fetchall()]
+                "SELECT char, ckey, realm, ambig FROM loot_history WHERE item_id IN (6401, 6402) ORDER BY item_id").fetchall()]
             assert again == snap and len(again) == 2
     finally:
         with M._db_lock, M._db() as conn:
@@ -3725,10 +3726,10 @@ def test_loot_history_keeps_realm_identity_separate():
         assert r["added"] == 3
         with M._db_lock, M._db() as conn:
             rows = {r["item_id"]: dict(r) for r in conn.execute(
-                "SELECT item_id, char, realm, ambig FROM loot_history WHERE item_id IN (6501, 6502, 6503)").fetchall()}
-            assert rows[6501]["char"] == "hyjal|arthas" and rows[6501]["realm"] == "hyjal"
+                "SELECT item_id, char, ckey, realm, ambig FROM loot_history WHERE item_id IN (6501, 6502, 6503)").fetchall()}
+            assert rows[6501]["ckey"] == "hyjal|arthas" and rows[6501]["char"] == "arthas" and rows[6501]["realm"] == "hyjal"
             assert rows[6501]["ambig"] == 0
-            assert rows[6502]["char"] == "archimonde|arthas" and rows[6502]["ambig"] == 0
+            assert rows[6502]["ckey"] == "archimonde|arthas" and rows[6502]["ambig"] == 0
             assert rows[6503]["ambig"] == 1      # nom seul, deux royaumes connus : ambigu, jamais attribué
         h = c.get("/api/loot/history/char/Arthas?realm=hyjal").json()
         assert [i["item_id"] for i in h["items"]] == [6501]
@@ -3743,6 +3744,99 @@ def test_loot_history_keeps_realm_identity_separate():
             conn.execute("DELETE FROM loot_history WHERE item_id IN (6501, 6502, 6503)")
             conn.execute("DELETE FROM char_links WHERE user_email IN (?,?)", mails)
             conn.execute("DELETE FROM wishlist WHERE user_email='cr1@test.local'")
+
+
+def test_loot_migration_repairs_early_betas_and_keeps_simultaneous_homonyms():
+    """Bases passées par 2026.12.006-b1 à -b3 (`char` réécrit) : remises lisibles par 2026.12.005.
+    Deux homonymes, même objet, même instant : deux lignes, et réimporter n'ajoute rien."""
+    from app.core.schema import _migrate_loot_identity
+    from app.services import loothistory as LH
+    at = float(int(time.time()) - 500)
+    try:
+        with M._db_lock, M._db() as conn:
+            for rl in ("hyjal", "archimonde"):
+                conn.execute("INSERT INTO loot_history (at, item_id, char, name, realm) VALUES (?, 6601, ?, 'Zed', ?)",
+                             (at, f"{rl}|zed", rl))
+            _migrate_loot_identity(conn)
+            rows = conn.execute("SELECT char, ckey FROM loot_history WHERE item_id=6601").fetchall()
+            assert {r["char"] for r in rows} == {"zed"}
+            assert {r["ckey"] for r in rows} == {"hyjal|zed", "archimonde|zed"}
+        text = f"CohorsLOOT1\nL|{int(at)}|6602|Zed-Hyjal|1|X\nL|{int(at)}|6602|Zed-Archimonde|1|X"
+        assert LH.import_text(text, "")["added"] == 2
+        again = LH.import_text(text, "")
+        assert again["added"] == 0 and again["known"] == 2
+        assert len(LH.for_char("Zed", realm="hyjal")) == 2
+    finally:
+        with M._db_lock, M._db() as conn:
+            conn.execute("DELETE FROM loot_history WHERE item_id IN (6601, 6602)")
+
+
+def test_database_is_backed_up_once_per_new_version(tmp_path, monkeypatch):
+    """Premier démarrage d'une nouvelle version : copie AVANT migration, une seule fois, 2 gardées."""
+    import sqlite3 as _sq
+    from app.core import schema as S
+    db = tmp_path / "wow.sqlite"
+    monkeypatch.setattr(S, "DB_PATH", db)
+    monkeypatch.setattr(S, "DATA_DIR", tmp_path)
+    folder = tmp_path / "db-backups"
+    S._backup_before_upgrade()                      # installation neuve : rien
+    assert not folder.exists()
+    con = _sq.connect(db)
+    con.executescript("CREATE TABLE users (id); INSERT INTO users VALUES (7);"
+                      "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+    con.commit()
+    S._backup_before_upgrade()
+    files = list(folder.glob("*.sqlite"))
+    assert len(files) == 1 and S.VERSION in files[0].name
+    assert _sq.connect(files[0]).execute("SELECT id FROM users").fetchone() == (7,)
+    con.execute("INSERT INTO meta VALUES ('app_version', ?)", (S.VERSION,))
+    con.commit()
+    S._backup_before_upgrade()                      # version inchangée : rien de plus
+    assert len(list(folder.iterdir())) == 1
+    con.execute("UPDATE meta SET value='2020.01.001'")
+    con.commit()
+    for i in range(3):
+        (folder / f"wow-2020010{i}-000000-avant-x.sqlite").write_bytes(b"")
+    S._backup_before_upgrade()
+    assert len(list(folder.glob("*.sqlite"))) == S.DB_BACKUPS_KEPT
+    monkeypatch.setattr(S, "DATA_DIR", tmp_path / "wow.sqlite")   # dossier impossible : pas d'exception
+    S._backup_before_upgrade()
+
+
+HARD_LATEST = ("services:\n  app:\n    image: ghcr.io/lostinthebugs/cohors:latest   # local\n    ports: [\"1:1\"]\n"
+               "  worker:\n    image: ghcr.io/lostinthebugs/cohors-simworker:latest\n")
+
+
+def test_update_fixes_a_compose_with_hard_coded_latest(tmp_path, monkeypatch):
+    """Vécu (lotp) : compose antérieur à 2026.12.001, `:latest` en dur → COHORS_TAG sans effet."""
+    mod, app, fake = _fake_updater(monkeypatch, tmp_path, "hard-latest",
+                                   running={"app": "2099.01.001", "worker": "2099.01.001"})
+    (app / "docker-compose.yml").write_text(HARD_LATEST, encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005-b1", "by": "test"}), encoding="utf-8")
+    monkeypatch.setattr(mod, "self_update", lambda v: "ok")
+    assert mod.main() == 0
+    assert fake.running == {"app": "2099.04.005-b1", "worker": "2099.04.005-b1"}
+    assert (app / "docker-compose.yml").read_text(encoding="utf-8") == HARD_LATEST.replace(
+        ":latest", ":${COHORS_TAG:-latest}")
+    saved = list(app.glob("docker-compose.yml.bak-*"))
+    assert len(saved) == 1 and saved[0].read_text(encoding="utf-8") == HARD_LATEST
+    mod.ensure_compose_follows_tag()                # déjà corrigé : aucune nouvelle copie
+    assert len(list(app.glob("docker-compose.yml.bak-*"))) == 1
+
+
+def test_update_refuses_a_frozen_image_before_any_action(tmp_path, monkeypatch):
+    mod, app, fake = _fake_updater(monkeypatch, tmp_path, "frozen",
+                                   running={"app": "2099.01.001", "worker": "2099.01.001"})
+    text = HARD_LATEST.replace("cohors:latest", "cohors:2099.01.001")
+    (app / "docker-compose.yml").write_text(text, encoding="utf-8")
+    (app / ".env").write_text("PORT=1\n", encoding="utf-8")
+    mod.REQ.write_text(json.dumps({"version": "2099.04.005", "by": "test"}), encoding="utf-8")
+    assert mod.main() == 1
+    assert fake.pulls == 0 and fake.ups == 0
+    assert (app / "docker-compose.yml").read_text(encoding="utf-8") == text
+    assert (app / ".env").read_text(encoding="utf-8") == "PORT=1\n"
+    assert "Aucune action" in json.loads(mod.STATUS.read_text(encoding="utf-8"))["result"]
+    assert not mod.HOLD.exists()
 
 
 # --- CSP : empreintes des scripts embarqués (2026.10.064, suivi de revue externe du 17/10) -------
@@ -3970,7 +4064,9 @@ def test_upd_state_detects_host_updater_too_old_and_page_shows_banner():
     # la page porte le bandeau, la commande figée sur le tag b2 et l'explication stable
     html = (SRC_DIR / "app/static/settings.html").read_text(encoding="utf-8")
     assert 'id="upd-updater-banner"' in html
-    assert "https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b3/deploy/apply-update.py" in html
+    # commande figée sur la version INSTALLÉE : un ancien tag purgé du dépôt ne la casse pas
+    assert "raw.githubusercontent.com/LostInTheBugs/cohors/' + v + '/deploy/apply-update.py" in html
+    assert "cohors/main/" not in html
     assert "Updater de l'hôte trop ancien pour le canal bêta" in html
     assert "2026.12.006 pour cette bêta" in html and 'id="upd-go-backup"' in html
 

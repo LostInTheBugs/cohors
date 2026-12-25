@@ -238,7 +238,7 @@ function renderToday(d) {
     const when = document.createElement("span"); when.className = "meta"; when.textContent = fmtTodayDate(r.starts);
     const cd = document.createElement("span"); cd.className = "rcd"; cd.textContent = raidCountdown(r.starts);
     const st = document.createElement("span"); st.className = "meta";
-    st.textContent = todayT("status_" + (r.my_status || "none"));
+    st.textContent = r.my_status === "unknown" ? "" : todayT("status_" + (r.my_status || "none"));
     rb.append(lbl, t, when, cd, st);
     box.appendChild(rb);
   }
@@ -249,7 +249,7 @@ function renderToday(d) {
     msg.textContent = todayT(a.text_key, a.params);
     row.append(sev, msg);
     if (a.cta) {
-      if (a.kind === "not_signed" && d.next_raid) {
+      if (a.kind === "not_signed" && d.next_raid && d.next_raid.id != null) {
         const btn = document.createElement("button");
         btn.type = "button"; btn.className = "tcta urgent";
         btn.textContent = todayT(a.cta.label_key);

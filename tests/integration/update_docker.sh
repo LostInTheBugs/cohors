@@ -32,6 +32,8 @@
 #      de la copie de test pointé sur 127.0.0.1) -> mise à jour OK, deploy/apply-update.py
 #      REMPLACÉ par le fichier du serveur, apply-update.py.bak présent, statut
 #      updater_self_update = « ok : … »
+#   g) compose ancien avec :latest ÉCRIT EN DUR, V1 en marche, demande V2 (≠ :latest) -> compose
+#      corrigé (copie .bak), V2 en marche ; puis V4 malade -> retour arrière en V2
 #
 # Sortie en échec à la première vérification ratée (set -euo pipefail + assert).
 set -euo pipefail
@@ -65,6 +67,7 @@ S1=""
 S2=""
 S3=""
 S4=""
+S5=""
 HTTP_PID=""
 
 compose() { # dir args...
@@ -112,6 +115,7 @@ cleanup() {
   [ -n "$S2" ] && compose "$S2" down -v --remove-orphans >/dev/null 2>&1
   [ -n "$S3" ] && compose "$S3" down -v --remove-orphans >/dev/null 2>&1
   [ -n "$S4" ] && compose "$S4" down -v --remove-orphans >/dev/null 2>&1
+  [ -n "$S5" ] && compose "$S5" down -v --remove-orphans >/dev/null 2>&1
   [ -n "$HTTP_PID" ] && kill "$HTTP_PID" >/dev/null 2>&1
   if [ "$STARTED_REGISTRY" = 1 ]; then
     docker rm -f "$REGISTRY_CONTAINER" >/dev/null 2>&1
@@ -333,5 +337,28 @@ grep -q "UPDATER_VERSION = \"$V2\"" "$S4/deploy/apply-update.py" \
   || fail "f) marque UPDATER_VERSION non mise à jour"
 assert_contains "ok : updater $V2" "$(status_get "$S4" updater_self_update)" "f) statut d'auto-mise à jour"
 ok "scénario f"
+
+# Libère les noms de conteneurs (cohors-it-*) avant le scénario g
+compose "$S4" down -v --remove-orphans >/dev/null
+
+echo "=== Scénario g : compose avec :latest en dur, demande $V2 puis $V4 (malade) ==="
+S5="$WORK/s5"
+prepare_app "$S5"
+sed -i 's#:${COHORS_TAG:-latest}#:latest#' "$S5/docker-compose.yml"
+assert_eq 2 "$(grep -c ':latest$' "$S5/docker-compose.yml")" "g) deux images en :latest en dur"
+start_stack "$S5"
+assert_eq "$V1" "$(label_of "$S5" app)" "g) app en $V1 via :latest"
+echo "{\"version\":\"$V2\",\"by\":\"integration\"}" > "$S5/data/update-request.json"
+rc=0; run_updater "$S5" || rc=$?
+assert_eq 0 "$rc" "g) la mise à jour doit réussir"
+assert_eq "$V2" "$(label_of "$S5" app)" "g) app en $V2"
+assert_eq "$V2" "$(label_of "$S5" worker)" "g) worker en $V2"
+assert_eq 1 "$(find "$S5" -maxdepth 1 -name 'docker-compose.yml.bak-*' | wc -l)" "g) copie du compose"
+echo "{\"version\":\"$V4\",\"by\":\"integration\"}" > "$S5/data/update-request.json"
+rc=0; run_updater "$S5" || rc=$?
+assert_eq 1 "$rc" "g) $V4 malade doit échouer"
+assert_eq "$V2" "$(label_of "$S5" app)" "g) app revenue en $V2"
+[ ! -e "$S5/data/update-hold" ] || fail "g) update-hold créé alors que le retour arrière a réussi"
+ok "scénario g"
 
 echo "TOUS LES SCÉNARIOS D'INTÉGRATION ONT RÉUSSI"
