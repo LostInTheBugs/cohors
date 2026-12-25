@@ -31,11 +31,9 @@ jobs:
             echo "=== scénario $sc ==="
             COHORS_SCENARIO=$sc lua5.1 tools/addon-harness.lua
           done
-          # L'ANCIEN addon 1.16.1 (tag 2026.12.005) face à un export CohorsLC2 : il doit refuser
+          # L'ANCIEN addon 1.16.1 (copie figée : un tag peut être purgé du dépôt) face à un export CohorsLC2 : il doit refuser
           # avec « en-tête CohorsLC1 introuvable » (le message que le site évite via l'export LC1).
-          git fetch --depth=1 origin refs/tags/2026.12.005:refs/tags/2026.12.005
-          git show 2026.12.005:addon/Cohors/Cohors.lua > /tmp/Cohors-1.16.1.lua
-          COHORS_ADDON=/tmp/Cohors-1.16.1.lua COHORS_SCENARIO=oldaddon lua5.1 tools/addon-harness.lua
+          COHORS_ADDON=tests/fixtures/Cohors-1.16.1.lua COHORS_SCENARIO=oldaddon lua5.1 tools/addon-harness.lua
       - name: Run tests
         run: python -m pytest -q
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

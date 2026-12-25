@@ -2,6 +2,42 @@
 
 All notable changes to this project are documented in this file.
 
+## 2026.12.006-b4 - 2026-12-25
+
+Beta pre-release. The stable 2026.12.006 will ship the same code once this beta has been
+validated in game.
+
+### Fixed
+
+- The "Tonight / To do" card now reads the in-game calendar imported by the add-on. Guilds that
+  only plan their raids in game were told "No raid planned". The card shows the nearest raid and
+  your answer in game (or that you are not on the invite list). For you: the next raid finally
+  shows up; since the site cannot answer an in-game invite, the button opens the calendar.
+- A failed update can no longer hide the loot history. The new realm-aware identity is stored
+  next to the old one instead of replacing it, so an automatic rollback to 2026.12.005 still
+  reads every line. For you: nothing to do, databases that went through an earlier beta are
+  repaired at startup.
+- The host updater handles installations whose `docker-compose.yml` still says `:latest` (created
+  before 2026.12.001). Pinning a version had no effect there: a beta never installed, and a
+  rollback restarted the broken image. The two image lines are switched to
+  `${COHORS_TAG:-latest}`, after a dated copy of the file. For you: nothing to do; if you froze an
+  image version yourself, the update stops before touching anything and says what to change.
+- Changing the update channel checks for a new version right away instead of waiting for the next
+  scheduled check. For you: pick Beta or Stable and the result shows immediately.
+- The one-time command shown when the host updater is too old now targets the installed version.
+
+### Added
+
+- The first start of a new version copies the database to `DATA_DIR/db-backups` before changing
+  it; the two most recent copies are kept. For you: a safety net at each update, on top of your own
+  backups. Plan for up to twice the size of your database.
+
+### Security
+
+- `cryptography`, `certifi` and `opentelemetry-api` updated to versions without known
+  vulnerabilities; the locked dependencies are now audited every week. For you: your saved API keys
+  and tokens keep working.
+
 ## 2026.12.006-b3 - 2026-12-20
 
 Beta pre-release. The stable 2026.12.006 will ship the same code once this beta has been
@@ -206,7 +242,7 @@ exactly the same code once this beta has been validated in game.
   do this in the folder that holds your `docker-compose.yml` — it saves a copy first, downloads
   to a separate file and points at this version (`2026.12.004`), not at whatever `main` holds
   later: `cp docker-compose.yml docker-compose.yml.bak`
-  `curl -fsSL -o docker-compose.yml.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.004/deploy/docker-compose.yml`
+  `curl -fsSL -o docker-compose.yml.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.005/deploy/docker-compose.yml`
   `diff docker-compose.yml.bak docker-compose.yml.new` — report your own settings (port, paths,
   network, Traefik labels…) into `docker-compose.yml.new`, then
   `mv docker-compose.yml.new docker-compose.yml` and `docker compose up -d`.

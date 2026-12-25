@@ -11,6 +11,8 @@ instant, same item, same character) is skipped. Characters are keyed by their CO
 realm slug + name, lower case, accents kept (« royaume|nom », voir app.core.identity). An old line
 with a name but no realm is associated only when exactly one character of that name is known;
 with several candidates it is kept and marked ambiguous (ambig=1), never attributed by guessing.
+The complete key lives in `ckey`; `char` keeps the bare name read by versions up to 2026.12.005, so a
+rollback to one of them still finds the whole history.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import time
 
 from app.core.db import _db, _db_lock
 from app.core.identity import char_key, name_key, realm_slug, split_who
+from app.core.schema import free_loot_at
 
 LH_FORMAT = "CohorsLOOT1"
 LH_DAYS = 30                 # « a eu N objets ces 30 derniers jours »
@@ -98,12 +101,16 @@ def import_text(text: str, by: str) -> dict:
         for r in rows:
             realm, ambig = (r["realm"], 0) if r["realm"] else _resolve(conn, r["name"], "")
             key = char_key(r["name"], realm) if realm else name_key(r["name"])
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO loot_history (at, item_id, char, name, item_name, encounter, added_by, added, realm, ambig) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (r["at"], r["item_id"], key, r["name"], r["item_name"], r["encounter"], by, now, realm, ambig))
-            if cur.rowcount:
-                new.append({**r, "char": key, "realm": realm, "ambig": ambig})
+            bare = name_key(r["name"])
+            if conn.execute("SELECT 1 FROM loot_history WHERE at >= ? AND at < ? AND item_id=? AND char=? AND ckey=?",
+                            (r["at"], r["at"] + 0.06, r["item_id"], bare, key)).fetchone():
+                continue
+            conn.execute(
+                "INSERT INTO loot_history (at, item_id, char, name, item_name, encounter, added_by, added, realm, ambig, ckey) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (free_loot_at(conn, r["at"], r["item_id"], bare), r["item_id"], bare, r["name"], r["item_name"],
+                 r["encounter"], by, now, realm, ambig, key))
+            new.append({**r, "char": key, "realm": realm, "ambig": ambig})
         owner = {char_key(x["name"], x["realm"]): x["user_email"] for x in conn.execute(
             "SELECT name, realm, user_email FROM char_links").fetchall()}
         wish = {(x["user_email"], int(x["item_id"])): bool(x["prio"]) for x in conn.execute(
@@ -151,8 +158,8 @@ def loot_embed(new: list, guild: str = "la guilde", link: str = "", color: int =
 def counts(conn, days: int = LH_DAYS) -> dict:
     """{clé canonique « royaume|nom » : objets reçus sur la période} (lignes ambiguës exclues)."""
     since = time.time() - days * 86400
-    return {r["char"]: int(r["n"]) for r in conn.execute(
-        "SELECT char, COUNT(*) AS n FROM loot_history WHERE at >= ? AND ambig=0 GROUP BY char", (since,)).fetchall()}
+    return {r["ckey"]: int(r["n"]) for r in conn.execute(
+        "SELECT ckey, COUNT(*) AS n FROM loot_history WHERE at >= ? AND ambig=0 GROUP BY ckey", (since,)).fetchall()}
 
 
 def for_char(name: str, days: int = 90, limit: int = 50, realm: str = "") -> list:
@@ -163,7 +170,7 @@ def for_char(name: str, days: int = 90, limit: int = 50, realm: str = "") -> lis
             rl, ambig = _resolve(conn, name, "")
             key = char_key(name, rl) if (rl and not ambig) else name_key(name)
         rows = conn.execute(
-            "SELECT at, item_id, item_name FROM loot_history WHERE char=? AND at >= ? AND ambig=0 "
+            "SELECT at, item_id, item_name FROM loot_history WHERE ckey=? AND at >= ? AND ambig=0 "
             "ORDER BY at DESC LIMIT ?", (key, since, limit)).fetchall()
     return [dict(r) for r in rows]
 
@@ -192,7 +199,7 @@ def received(conn, chars, item_ids, days: int = 90) -> dict:
     since = time.time() - days * 86400
     out: dict = {}
     klist = sorted(keys)
-    q = ("SELECT at, item_id, name FROM loot_history WHERE at >= ? AND ambig=0 AND char IN (%s) "
+    q = ("SELECT at, item_id, name FROM loot_history WHERE at >= ? AND ambig=0 AND ckey IN (%s) "
          "AND item_id IN (%s) ORDER BY at DESC" % (",".join("?" * len(klist)), ",".join("?" * len(ids))))
     for r in conn.execute(q, (since, *klist, *ids)).fetchall():
         out.setdefault(int(r["item_id"]), []).append({"name": r["name"], "at": r["at"]})

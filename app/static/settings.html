@@ -985,10 +985,12 @@ $("#mail-test").addEventListener("click", async () => {
 });
 
 // ---- Mises à jour de l'application ----
-// Commande unique quand l'updater de l'hôte est trop ancien (figée sur le tag 2026.12.006-b3 :
-// un script déjà installé sur l'hôte ne peut pas être changé à distance).
-const UPD_UPDATER_CMD = 'd=$(systemctl show -p WorkingDirectory --value cohors-update.service); d=${d:-/opt/cohors}; cd "$d" && cp deploy/apply-update.py deploy/apply-update.py.bak && curl -fsSL -o deploy/apply-update.py.new https://raw.githubusercontent.com/LostInTheBugs/cohors/2026.12.006-b3/deploy/apply-update.py && python3 -m py_compile deploy/apply-update.py.new && mv deploy/apply-update.py.new deploy/apply-update.py';
+// Commande unique quand l'updater de l'hôte est trop ancien, figée sur le tag de la version INSTALLÉE
+// (jamais main ; un script déjà installé sur l'hôte ne peut pas être changé à distance).
+let UPD_UPDATER_CMD = "";
+const updUpdaterCmd = (v) => 'd=$(systemctl show -p WorkingDirectory --value cohors-update.service); d=${d:-/opt/cohors}; cd "$d" && cp deploy/apply-update.py deploy/apply-update.py.bak && curl -fsSL -o deploy/apply-update.py.new https://raw.githubusercontent.com/LostInTheBugs/cohors/' + v + '/deploy/apply-update.py && python3 -m py_compile deploy/apply-update.py.new && mv deploy/apply-update.py.new deploy/apply-update.py';
 function updRender(st) {
+  UPD_UPDATER_CMD = updUpdaterCmd(String(st.current || ""));
   const ap = st.applier || {};
   $("#upd-cur").textContent = "v" + st.current;
   const curIsBeta = /-b\d+$/.test(String(st.current || ""));

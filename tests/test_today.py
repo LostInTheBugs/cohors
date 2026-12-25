@@ -126,8 +126,8 @@ def test_today_contract_and_all_ready_when_everything_is_fine():
         d = c.get("/api/me/today").json()
         assert set(d.keys()) == {"greeting_name", "next_raid", "actions"}
         nr = d["next_raid"]
-        assert set(nr.keys()) == {"id", "title", "starts", "instance", "my_status"}
-        assert nr["id"] == rid and nr["title"] == "TEST-TODAY raid calme"
+        assert set(nr.keys()) == {"id", "source", "title", "starts", "instance", "imported_at", "my_status"}
+        assert nr["source"] == "site" and nr["id"] == rid and nr["title"] == "TEST-TODAY raid calme"
         assert nr["instance"] is None and nr["my_status"] == "yes"
         assert len(d["actions"]) == 1 and d["actions"][0]["kind"] == "all_ready"
         assert d["actions"][0]["text_key"] == "all_ready"
@@ -287,6 +287,86 @@ def test_today_craftable_skips_my_own_characters_and_caps_at_two():
     finally:
         _cleanup(email, [("hyjal", nm)])
         _clean_tables()
+
+
+def _game_calendar(events, meta=None):
+    with M._db_lock, M._db() as conn:
+        conn.execute("DELETE FROM gcal_import")
+        conn.execute("DELETE FROM gcal_meta WHERE event_key LIKE 'id:77%'")
+        if events is not None:
+            conn.execute("INSERT INTO gcal_import (id, ts, player, data) VALUES (1,?,?,?)",
+                         (time.time(), "test", json.dumps({"events": events})))
+        for key, data in (meta or {}).items():
+            conn.execute("INSERT INTO gcal_meta (event_key, data) VALUES (?,?)", (key, json.dumps(data)))
+
+
+def test_today_reads_the_in_game_calendar():
+    """Vécu (lotp, 25/12/2026) : raids tenus dans le calendrier du jeu seulement → « Aucun raid prévu »."""
+    email, other, nm = "today-game@test.local", "today-game2@test.local", "todaygamechar"
+    soon = time.time() + 3 * 86400
+
+    def ev(inv, **kw):
+        return {"id": 7701, "title": "Raid", "type": 0, "ts": soon, "inv": inv, **kw}
+    try:
+        _link(email, "chants-eternels", nm, "Todaygamechar", 1)
+        _fresh_sim(email)
+        c = _client(email, "10.99.70.31")
+
+        def today():
+            return c.get("/api/me/today").json()
+        # invité, sans réponse : action urgente, sans bouton d'inscription (id nul)
+        _game_calendar([{"id": 7700, "title": "Sortie", "type": 4, "ts": soon - 86400, "inv": []},
+                        ev([{"n": "Todaygamechar", "s": 0}])])
+        d = today()
+        assert d["next_raid"]["source"] == "game" and d["next_raid"]["id"] is None
+        assert d["next_raid"]["title"] == "Raid" and d["next_raid"]["my_status"] == "none"
+        assert d["actions"][0]["kind"] == "not_signed_game" and d["actions"][0]["cta"]["href"] == "/calendar"
+        # réponses du jeu, nom avec royaume (accents, espaces retirés par le client)
+        for s, want in ((1, "yes"), (3, "yes"), (2, "no"), (8, "maybe")):
+            _game_calendar([ev([{"n": "Todaygamechar-Chantséternels", "s": s}])])
+            assert today()["next_raid"]["my_status"] == want
+        assert today()["actions"][0]["kind"] == "all_ready"
+        # un homonyme d'un autre royaume n'est pas moi
+        _game_calendar([ev([{"n": "Todaygamechar-Hyjal", "s": 1}])])
+        d = today()
+        assert d["next_raid"]["my_status"] == "not_invited"
+        assert all(a["kind"] != "not_signed_game" for a in d["actions"])
+        # réponse forcée par un officier
+        _game_calendar([ev([{"n": "Todaygamechar", "s": 0}])], {"id:7701": {"ovr": {"Todaygamechar": "ok"}}})
+        assert today()["next_raid"]["my_status"] == "yes"
+        # nom sans royaume porté aussi par un autre compte : jamais attribué au hasard
+        _link(other, "hyjal", nm, "Todaygamechar", 1)
+        _game_calendar([ev([{"n": "Todaygamechar", "s": 1}])])
+        assert today()["next_raid"]["my_status"] == "not_invited"
+        _cleanup(other)
+        # même soirée sur le site : le raid du site prime ; soirée du jeu plus proche : c'est elle
+        rid = _raid("TEST-TODAY meme soir", soon + 600)
+        assert today()["next_raid"]["id"] == rid
+        _cleanup("nobody@test.local")
+        _raid("TEST-TODAY plus tard", soon + 5 * 86400)
+        assert today()["next_raid"]["source"] == "game"
+        # raid passé, import illisible : aucun raid, aucune erreur
+        _cleanup("nobody@test.local")
+        _game_calendar([ev([], ts=time.time() - 4 * 3600)])
+        assert today()["next_raid"] is None
+        with M._db_lock, M._db() as conn:
+            conn.execute("UPDATE gcal_import SET data='{'")
+        assert today()["next_raid"] is None
+    finally:
+        _game_calendar(None)
+        _cleanup(email)
+        _cleanup(other)
+
+
+def test_today_in_game_raid_without_linked_character():
+    email = "today-game3@test.local"
+    try:
+        _game_calendar([{"id": 7701, "title": "Raid", "type": 0, "ts": time.time() + 86400, "inv": []}])
+        d = _client(email, "10.99.70.32").get("/api/me/today").json()
+        assert d["next_raid"]["my_status"] == "unknown" and d["actions"][0]["kind"] == "link_char"
+    finally:
+        _game_calendar(None)
+        _cleanup(email)
 
 
 def _parse_today_table(src: str) -> dict:

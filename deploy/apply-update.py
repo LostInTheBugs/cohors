@@ -328,6 +328,55 @@ def _restore_after_failed_up(previous_running: str) -> str:
     return f"échec, retour à {previous_running} réussi, épinglé sur {previous_running}"
 
 
+# Lignes `image:` de Cohors dans le compose, quel que soit le registre.
+_IMAGE_RE = re.compile(
+    r"""^(?P<head>[ \t]+image:[ \t]*["']?)(?P<repo>[^\s"'#]*?/cohors(?:-simworker)?)"""
+    r"""(?P<ref>[:@][^\s"'#]+)?(?P<tail>["']?[ \t]*(?:#.*)?)$""", re.M)
+
+
+def ensure_compose_follows_tag() -> None:
+    """Vérifie que les images Cohors du compose suivent bien `COHORS_TAG`.
+
+    Les installations antérieures à 2026.12.001 ont `:latest` ÉCRIT EN DUR : épingler une version dans
+    `.env` n'y a aucun effet. Une bêta ne s'installerait jamais et, après une version cassée, le retour
+    arrière relancerait la même image. `:latest` (ou aucun tag) est donc remplacé par
+    `${COHORS_TAG:-latest}` — strictement équivalent tant que COHORS_TAG est absent — après une copie
+    `docker-compose.yml.bak-<horodatage>` ; le reste du fichier n'est pas touché. Une image figée
+    autrement (version, digest) est un choix de l'administrateur : refus clair AVANT toute action."""
+    path = APP_DIR / "docker-compose.yml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"lecture de {path} impossible : {exc}. Aucune action n'a été effectuée.")
+    hard, frozen = [], []
+    for m in _IMAGE_RE.finditer(text):
+        ref = m.group("ref") or ""
+        if "COHORS_TAG" in ref:
+            continue
+        (hard if ref in ("", ":latest") else frozen).append(m.group("repo") + ref)
+    if frozen:
+        raise RuntimeError(
+            f"{path} fige l'image {', '.join(frozen)} : la mise à jour n'aurait aucun effet. Remplacez "
+            "la version par ${COHORS_TAG:-latest}. Aucune action n'a été effectuée.")
+    if not hard:
+        return
+
+    def follow(m: re.Match) -> str:
+        if (m.group("ref") or "") not in ("", ":latest"):
+            return m.group(0)
+        return f"{m.group('head')}{m.group('repo')}:${{COHORS_TAG:-latest}}{m.group('tail')}"
+
+    backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    try:
+        shutil.copy2(path, backup)
+        path.write_text(_IMAGE_RE.sub(follow, text), encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(
+            f"{path} utilise :latest en dur et n'a pas pu être corrigé ({exc}). Remplacez :latest par "
+            ":${COHORS_TAG:-latest} sur les deux lignes image. Aucun conteneur n'a été modifié.")
+    log(f"{path.name} : :latest remplacé par ${{COHORS_TAG:-latest}} (copie dans {backup.name})")
+
+
 def _archive_request() -> None:
     """Écarte la demande après un échec réel : elle est renommée
     `update-request.failed.json` pour que le timer ne la reprenne pas toutes les 5 minutes.
@@ -369,6 +418,7 @@ def apply_images(version: str) -> None:
             "docker compose ne connaît pas l'option --wait (Docker Compose trop ancien) : "
             "mettez à jour Docker Compose (v2.1.1 ou plus récent — "
             "https://docs.docker.com/compose/install/). Aucune action n'a été effectuée.")
+    ensure_compose_follows_tag()
     env = APP_DIR / ".env"
     previous = get_env_tag()   # valeur précédente, ou None (absence) : restaurée en cas d'échec
     env_existed = env.exists()
