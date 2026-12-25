@@ -488,7 +488,7 @@ def test_readme_install_commands_pinned_and_safe():
     assert urls, "commandes d'installation absentes du README"
     # Seule exception : la commande unique « rejoindre la bêta » (updater de l'hôte), figée
     # sur le tag de la bêta courante et limitée à deploy/apply-update.py.
-    beta_updater = ("2026.12.006-b3", "deploy/apply-update.py")
+    beta_updater = ("2026.12.006-b4", "deploy/apply-update.py")
     bad = [u for u in urls if u[0] != stable and u != beta_updater]
     assert not bad, f"URL raw non figée sur la stable {stable} : {bad}"
     assert sum(1 for u in urls if u == beta_updater) == 1, "commande beta de l'updater absente"
