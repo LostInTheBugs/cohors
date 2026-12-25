@@ -25,7 +25,7 @@ UPD_CHANNELS = ("stable", "beta")
 # dessous — ou sans version publiée (updater de 2026.12.005 et antérieurs) — le panneau
 # affiche la commande unique à exécuter sur le serveur : un script déjà installé ne peut pas
 # être changé à distance (c'est aussi une protection).
-UPDATER_MIN_VERSION = "2026.12.006-b3"
+UPDATER_MIN_VERSION = "2026.12.006-b4"
 UPD_DEFAULTS = {"upd_check_h": "24", "upd_apply_auto": "0", "update_channel": "stable"}
 _UPD_TAG_RE = re.compile(r"^(\d{4})\.(\d{2})\.(\d{3})(?:-([bc])(\d+))?$")
 _UPD_REQUEST = DATA_DIR / "update-request.json"
@@ -53,7 +53,7 @@ def _upd_set(updates: dict) -> None:
 def _upd_vtuple(version: str) -> tuple:
     """Clé de comparaison UNIQUE des versions du dépôt.
 
-    Ordre : 2026.12.005 < 2026.12.006-b1 < 2026.12.006-b3 < 2026.12.006 < 2026.12.006-c1
+    Ordre : 2026.12.005 < 2026.12.006-b1 < 2026.12.006-b4 < 2026.12.006 < 2026.12.006-c1
     < 2026.12.007-b1. Comparaison NUMÉRIQUE (jamais de chaînes : « -b10 » est après « -b9 »,
     « -c10 » après « -c9 »). Rang : bêta 0, stable 1, correction 2. Une version de format
     inconnu reste comparable (base numérique, rang -1 : avant toute version valide de même

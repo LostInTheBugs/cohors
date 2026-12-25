@@ -103,7 +103,7 @@ REPO = "LostInTheBugs/cohors"
 # l'auto-mise à jour : un fichier récupéré au tag X doit porter X ou une marque compatible.
 # À bumper avec la release (VERSION) — sinon une mise à jour vers la nouvelle version garde
 # simplement l'updater courant (jamais d'échec de la mise à jour pour autant).
-UPDATER_VERSION = "2026.12.006-b3"
+UPDATER_VERSION = "2026.12.006-b4"
 RAW_BASE = f"https://raw.githubusercontent.com/{REPO}"
 VERSION_RE = re.compile(r"^\d{4}\.\d{2}\.\d{3}(?:-[bc]\d+)?$")
 DRY = "--dry-run" in sys.argv
