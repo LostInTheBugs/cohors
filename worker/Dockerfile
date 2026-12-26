@@ -10,7 +10,7 @@
 # Dependabot (écosystème docker) met à jour les digests.
 FROM docker:cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS dockercli
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 ENV PYTHONUNBUFFERED=1
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 
